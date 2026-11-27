@@ -44,7 +44,6 @@
 # directories `include/fastatoms/build/` and `src/build/`, and new files there
 # are silently never committed.
 /build/
-/build_cpp/
 /Build/
 /build-*/
 

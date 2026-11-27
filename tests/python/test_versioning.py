@@ -69,13 +69,16 @@ def tool():
 
 @pytest.fixture
 def project(tmp_path):
-    """A minimal tree carrying the two files the tool writes, already drifted."""
-    (tmp_path / "CMakeLists.txt").write_text(
-        'cmake_minimum_required(VERSION 3.20)\n\n'
-        'project(FastAtoms\n'
-        '    VERSION 0.1.2\n'
-        '    DESCRIPTION "test"\n'
-        '    LANGUAGES CXX)\n', encoding="utf-8")
+    """A minimal tree carrying the files the tool writes, already drifted."""
+    (tmp_path / "Cargo.toml").write_text(
+        '[workspace]\n'
+        'resolver = "2"\n'
+        'members = ["crates/fastatoms-core"]\n\n'
+        '[workspace.package]\n'
+        'version = "0.1.2"\n'
+        'edition = "2021"\n\n'
+        '[workspace.dependencies]\n'
+        'nalgebra = "0.33.3"\n', encoding="utf-8")
     (tmp_path / "conda").mkdir()
     (tmp_path / "conda" / "meta.yaml").write_text(
         '{% set name = "fastatoms" %}\n'
@@ -88,8 +91,8 @@ def project(tmp_path):
         'name = "fastatoms"\n'
         'version = "0.1.1"\n'
         'requires-python = ">=3.9"\n\n'
-        '[tool.scikit-build]\n'
-        'minimum-version = "0.10"\n', encoding="utf-8")
+        '[tool.maturin]\n'
+        'manifest-path = "crates/fastatoms-py/Cargo.toml"\n', encoding="utf-8")
     return tmp_path
 
 
@@ -187,7 +190,7 @@ def test_check_reports_drift(project):
 def test_sync_repairs_drift_from_the_source_of_truth(project):
     assert run(project, "--sync").returncode == 0
     assert 'version = "0.1.2"' in (project / "pyproject.toml").read_text()
-    assert "VERSION 0.1.2" in (project / "CMakeLists.txt").read_text()
+    assert 'version = "0.1.2"' in (project / "Cargo.toml").read_text()
     assert 'set version = "0.1.2"' in (project / "conda" / "meta.yaml").read_text()
     assert run(project, "--check").returncode == 0
 
@@ -204,7 +207,8 @@ def test_the_conda_recipe_takes_the_pep440_spelling(project):
 
 def test_a_bump_writes_every_file(project):
     assert run(project, "--minor").returncode == 0
-    assert "VERSION 0.2.0" in (project / "CMakeLists.txt").read_text()
+    assert 'version = "0.2.0"' in (project / "Cargo.toml").read_text()
+    assert 'nalgebra = "0.33.3"' in (project / "Cargo.toml").read_text()
     assert 'version = "0.2.0"' in (project / "pyproject.toml").read_text()
     assert 'set version = "0.2.0"' in (project / "conda" / "meta.yaml").read_text()
     assert run(project, "--check").returncode == 0
@@ -212,8 +216,8 @@ def test_a_bump_writes_every_file(project):
 
 def test_a_prerelease_is_written_in_each_dialect(project):
     assert run(project, "--set", "1.0.0-rc.1").returncode == 0
-    # CMake cannot express a pre-release and would reject the semver form.
-    assert "VERSION 1.0.0\n" in (project / "CMakeLists.txt").read_text()
+    # Cargo accepts full semver pre-releases; Python/conda use PEP 440.
+    assert 'version = "1.0.0-rc.1"' in (project / "Cargo.toml").read_text()
     assert 'version = "1.0.0rc1"' in (project / "pyproject.toml").read_text()
 
 
@@ -232,23 +236,23 @@ def test_dry_run_writes_nothing(project):
 
 
 def test_surrounding_formatting_is_left_alone(project):
-    original = (project / "CMakeLists.txt").read_text()
+    original = (project / "Cargo.toml").read_text()
     run(project, "--patch")
-    updated = (project / "CMakeLists.txt").read_text()
-    assert updated == original.replace("VERSION 0.1.2", "VERSION 0.1.3")
+    updated = (project / "Cargo.toml").read_text()
+    assert updated == original.replace('version = "0.1.2"', 'version = "0.1.3"')
     # The unrelated pyproject keys are untouched.
     text = (project / "pyproject.toml").read_text()
-    assert 'minimum-version = "0.10"' in text
+    assert 'manifest-path = "crates/fastatoms-py/Cargo.toml"' in text
     assert 'requires-python = ">=3.9"' in text
 
 
 def test_a_failed_write_leaves_nothing_half_applied(project):
-    """The promise that makes this safe to run: CMakeLists moved and pyproject
+    """The promise that makes this safe to run: Cargo.toml moved and pyproject
     not is exactly the drift the tool exists to prevent, so a failure part-way
     through has to undo itself."""
-    cmake = project / "CMakeLists.txt"
+    cargo = project / "Cargo.toml"
     pyproject = project / "pyproject.toml"
-    before = cmake.read_text()
+    before = cargo.read_text()
 
     # Make the second target unwritable, so the pass fails after the first.
     pyproject.chmod(stat.S_IRUSR)
@@ -256,7 +260,7 @@ def test_a_failed_write_leaves_nothing_half_applied(project):
         finished = run(project, "--major")
         assert finished.returncode == 1
         assert "No files were changed" in finished.stderr
-        assert cmake.read_text() == before, "the first file was not rolled back"
+        assert cargo.read_text() == before, "the first file was not rolled back"
     finally:
         pyproject.chmod(stat.S_IRUSR | stat.S_IWUSR)
 
@@ -265,19 +269,19 @@ def test_a_missing_optional_file_is_skipped(project, tool):
     (project / "pyproject.toml").unlink()
     (project / "conda" / "meta.yaml").unlink()
     targets = tool.collect_targets(str(project))
-    assert [target.relpath for target in targets] == ["CMakeLists.txt"]
+    assert [target.relpath for target in targets] == ["Cargo.toml"]
     assert run(project, "--patch").returncode == 0
 
 
-def test_a_missing_cmakelists_is_an_error(tmp_path):
+def test_a_missing_cargotoml_is_an_error(tmp_path):
     finished = run(tmp_path, "--show")
     assert finished.returncode == 1
-    assert "CMakeLists.txt not found" in finished.stderr
+    assert "Cargo.toml not found" in finished.stderr
 
 
 def test_an_unparseable_version_is_reported_not_guessed(project):
-    (project / "CMakeLists.txt").write_text(
-        "project(FastAtoms VERSION not-a-version LANGUAGES CXX)\n", encoding="utf-8")
+    (project / "Cargo.toml").write_text(
+        '[workspace.package]\nversion = "not-a-version"\n', encoding="utf-8")
     finished = run(project, "--show")
     assert finished.returncode == 1
     assert "source of truth" in finished.stderr
