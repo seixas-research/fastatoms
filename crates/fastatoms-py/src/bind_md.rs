@@ -1,0 +1,1198 @@
+use std::sync::{Arc, Mutex};
+
+use numpy::{PyArray1, PyArray2};
+use pyo3::exceptions::PyRuntimeError;
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyString};
+
+use fastatoms_core::core::atoms::Atoms;
+use fastatoms_core::error::FastAtomsError;
+use fastatoms_core::io::parameters::{MolecularDynamicsParameters, SimulationParameters, Value};
+use fastatoms_core::md::{
+    barostat_names as core_barostat_names, instantaneous_pressure as core_instantaneous_pressure,
+    integrator_names as core_integrator_names, kinetic_stress as core_kinetic_stress,
+    make_barostat as core_make_barostat, make_dynamics as core_make_dynamics,
+    make_dynamics_from_simulation, make_dynamics_from_spec,
+    make_integrator as core_make_integrator, make_thermostat as core_make_thermostat,
+    momentum_degrees_of_freedom as core_momentum_degrees_of_freedom,
+    rescale_to_temperature as core_rescale_to_temperature, set_maxwell_boltzmann_velocities,
+    thermostat_names as core_thermostat_names, total_stress as core_total_stress, Barostat,
+    BerendsenBarostat, BerendsenThermostat, Constraints, Dynamics, DynamicsResult, DynamicsStep,
+    DynamicsStopReason, EulerIntegrator, Integrator, LangevinThermostat, LeapfrogIntegrator,
+    NoseHooverThermostat, NoseThermostat, ParrinelloRahmanBarostat, Thermostat, TrajectoryOptions,
+    TrajectoryWriter, VelocityVerletIntegrator,
+};
+
+use crate::bind_atoms::PyAtoms;
+use crate::bind_forcefield::PyConstraints;
+use crate::bind_io::{PyMolecularDynamicsParameters, PySimulationParameters};
+use crate::bind_optimize::merge_value_kwargs;
+use crate::helpers::{
+    kwargs_to_value, mat3_to_array, py_to_value, stash_py_err, take_stashed_py_err, to_py_err,
+    value_to_py, vec_to_array1,
+};
+
+#[pyclass(name = "DynamicsStopReason", eq, eq_int, from_py_object)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PyDynamicsStopReason {
+    #[pyo3(name = "completed")]
+    Completed = 0,
+    #[pyo3(name = "interrupted")]
+    Interrupted = 1,
+    #[pyo3(name = "unstable")]
+    Unstable = 2,
+}
+
+impl From<DynamicsStopReason> for PyDynamicsStopReason {
+    fn from(r: DynamicsStopReason) -> Self {
+        match r {
+            DynamicsStopReason::Completed => Self::Completed,
+            DynamicsStopReason::Interrupted => Self::Interrupted,
+            DynamicsStopReason::Unstable => Self::Unstable,
+        }
+    }
+}
+
+#[pyclass(name = "DynamicsStep", from_py_object)]
+#[derive(Clone, Copy)]
+pub struct PyDynamicsStep {
+    pub inner: DynamicsStep,
+}
+
+#[pymethods]
+impl PyDynamicsStep {
+    #[getter]
+    fn step(&self) -> i32 {
+        self.inner.step
+    }
+    #[getter]
+    fn time(&self) -> f64 {
+        self.inner.time
+    }
+    #[getter]
+    fn potential_energy(&self) -> f64 {
+        self.inner.potential_energy
+    }
+    #[getter]
+    fn kinetic_energy(&self) -> f64 {
+        self.inner.kinetic_energy
+    }
+    #[getter]
+    fn total_energy(&self) -> f64 {
+        self.inner.total_energy
+    }
+    #[getter]
+    fn conserved_energy(&self) -> f64 {
+        self.inner.conserved_energy
+    }
+    #[getter]
+    fn temperature(&self) -> f64 {
+        self.inner.temperature
+    }
+    #[getter]
+    fn pressure(&self) -> f64 {
+        self.inner.pressure
+    }
+    #[getter]
+    fn volume(&self) -> f64 {
+        self.inner.volume
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "DynamicsStep(step={}, time={:.1} fs, T={:.1} K, E={:.6} eV)",
+            self.inner.step, self.inner.time, self.inner.temperature, self.inner.total_energy
+        )
+    }
+}
+
+#[pyclass(name = "DynamicsResult", from_py_object)]
+#[derive(Clone)]
+pub struct PyDynamicsResult {
+    pub inner: DynamicsResult,
+}
+
+#[pymethods]
+impl PyDynamicsResult {
+    #[getter]
+    fn reason(&self) -> PyDynamicsStopReason {
+        self.inner.reason.into()
+    }
+    #[getter]
+    fn steps(&self) -> i32 {
+        self.inner.steps
+    }
+    #[getter]
+    fn evaluations(&self) -> i32 {
+        self.inner.evaluations
+    }
+    #[getter]
+    fn time(&self) -> f64 {
+        self.inner.time
+    }
+    #[getter]
+    fn message(&self) -> &str {
+        &self.inner.message
+    }
+    #[getter]
+    fn history(&self) -> Vec<PyDynamicsStep> {
+        self.inner
+            .history
+            .iter()
+            .copied()
+            .map(|inner| PyDynamicsStep { inner })
+            .collect()
+    }
+    #[getter]
+    fn completed(&self) -> bool {
+        self.inner.reason == DynamicsStopReason::Completed
+    }
+
+    fn energy_drift_per_atom(&self, natoms: usize) -> f64 {
+        self.inner.energy_drift_per_atom(natoms)
+    }
+
+    fn __bool__(&self) -> bool {
+        self.inner.reason == DynamicsStopReason::Completed
+    }
+
+    fn __repr__(&self) -> String {
+        self.inner.to_string_repr()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Integrators
+// ---------------------------------------------------------------------------
+
+#[pyclass(name = "Integrator", subclass, from_py_object)]
+#[derive(Clone)]
+pub struct PyIntegrator {
+    pub inner: Arc<Mutex<dyn Integrator>>,
+}
+
+impl PyIntegrator {
+    fn lock(&self) -> PyResult<std::sync::MutexGuard<'_, dyn Integrator + 'static>> {
+        self.inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("integrator mutex poisoned"))
+    }
+}
+
+pub fn integrator_arc_to_py(
+    py: Python<'_>,
+    int: Arc<Mutex<dyn Integrator>>,
+) -> PyResult<Py<PyAny>> {
+    enum Kind {
+        Euler,
+        Verlet,
+        Leapfrog,
+        Base,
+    }
+    let kind = {
+        let guard = int
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("integrator mutex poisoned"))?;
+        let any = guard.as_any();
+        if any.is::<EulerIntegrator>() {
+            Kind::Euler
+        } else if any.is::<VelocityVerletIntegrator>() {
+            Kind::Verlet
+        } else if any.is::<LeapfrogIntegrator>() {
+            Kind::Leapfrog
+        } else {
+            Kind::Base
+        }
+    };
+    let base = PyIntegrator { inner: int };
+    match kind {
+        Kind::Euler => Ok(Bound::new(py, PyClassInitializer::from(base).add_subclass(PyEuler))?
+            .into_any()
+            .unbind()),
+        Kind::Verlet => Ok(
+            Bound::new(py, PyClassInitializer::from(base).add_subclass(PyVelocityVerlet))?
+                .into_any()
+                .unbind(),
+        ),
+        Kind::Leapfrog => Ok(
+            Bound::new(py, PyClassInitializer::from(base).add_subclass(PyLeapfrog))?
+                .into_any()
+                .unbind(),
+        ),
+        Kind::Base => Ok(Bound::new(py, base)?.into_any().unbind()),
+    }
+}
+
+#[pymethods]
+impl PyIntegrator {
+    #[getter]
+    fn name(&self) -> PyResult<String> {
+        Ok(self.lock()?.name().to_string())
+    }
+    #[getter]
+    fn is_symplectic(&self) -> PyResult<bool> {
+        Ok(self.lock()?.is_symplectic())
+    }
+    fn __repr__(&self) -> PyResult<String> {
+        Ok(self.lock()?.to_string_repr())
+    }
+}
+
+#[pyclass(name = "Euler", extends = PyIntegrator)]
+pub struct PyEuler;
+
+#[pymethods]
+impl PyEuler {
+    #[new]
+    fn new() -> PyClassInitializer<Self> {
+        PyClassInitializer::from(PyIntegrator {
+            inner: Arc::new(Mutex::new(EulerIntegrator)),
+        })
+        .add_subclass(Self)
+    }
+}
+
+#[pyclass(name = "VelocityVerlet", extends = PyIntegrator)]
+pub struct PyVelocityVerlet;
+
+#[pymethods]
+impl PyVelocityVerlet {
+    #[new]
+    fn new() -> PyClassInitializer<Self> {
+        PyClassInitializer::from(PyIntegrator {
+            inner: Arc::new(Mutex::new(VelocityVerletIntegrator)),
+        })
+        .add_subclass(Self)
+    }
+}
+
+#[pyclass(name = "Leapfrog", extends = PyIntegrator)]
+pub struct PyLeapfrog;
+
+#[pymethods]
+impl PyLeapfrog {
+    #[new]
+    fn new() -> PyClassInitializer<Self> {
+        PyClassInitializer::from(PyIntegrator {
+            inner: Arc::new(Mutex::new(LeapfrogIntegrator::default())),
+        })
+        .add_subclass(Self)
+    }
+}
+
+#[pyfunction]
+fn make_integrator(py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
+    let int = core_make_integrator(name).map_err(to_py_err)?;
+    integrator_arc_to_py(py, int)
+}
+
+#[pyfunction]
+fn integrator_names() -> Vec<String> {
+    core_integrator_names()
+}
+
+// ---------------------------------------------------------------------------
+// Thermostats
+// ---------------------------------------------------------------------------
+
+#[pyclass(name = "Thermostat", subclass, from_py_object)]
+#[derive(Clone)]
+pub struct PyThermostat {
+    pub inner: Arc<Mutex<dyn Thermostat>>,
+}
+
+impl PyThermostat {
+    fn lock(&self) -> PyResult<std::sync::MutexGuard<'_, dyn Thermostat + 'static>> {
+        self.inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("thermostat mutex poisoned"))
+    }
+}
+
+pub fn thermostat_arc_to_py(py: Python<'_>, th: Arc<Mutex<dyn Thermostat>>) -> PyResult<Py<PyAny>> {
+    enum Kind {
+        Berendsen,
+        Langevin,
+        Nose,
+        NoseHoover,
+        Base,
+    }
+    let kind = {
+        let guard = th
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("thermostat mutex poisoned"))?;
+        let any = guard.as_any();
+        if any.is::<BerendsenThermostat>() {
+            Kind::Berendsen
+        } else if any.is::<LangevinThermostat>() {
+            Kind::Langevin
+        } else if any.is::<NoseThermostat>() {
+            Kind::Nose
+        } else if any.is::<NoseHooverThermostat>() {
+            Kind::NoseHoover
+        } else {
+            Kind::Base
+        }
+    };
+    let base = PyThermostat { inner: th };
+    match kind {
+        Kind::Berendsen => Ok(
+            Bound::new(py, PyClassInitializer::from(base).add_subclass(PyBerendsenThermostat))?
+                .into_any()
+                .unbind(),
+        ),
+        Kind::Langevin => Ok(
+            Bound::new(py, PyClassInitializer::from(base).add_subclass(PyLangevin))?
+                .into_any()
+                .unbind(),
+        ),
+        Kind::Nose => Ok(
+            Bound::new(py, PyClassInitializer::from(base).add_subclass(PyNose))?
+                .into_any()
+                .unbind(),
+        ),
+        Kind::NoseHoover => Ok(
+            Bound::new(py, PyClassInitializer::from(base).add_subclass(PyNoseHoover))?
+                .into_any()
+                .unbind(),
+        ),
+        Kind::Base => Ok(Bound::new(py, base)?.into_any().unbind()),
+    }
+}
+
+#[pymethods]
+impl PyThermostat {
+    #[getter]
+    fn name(&self) -> PyResult<String> {
+        Ok(self.lock()?.name().to_string())
+    }
+    #[getter]
+    fn parameters(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let p = self.lock()?.parameters().clone();
+        value_to_py(py, &p)
+    }
+    #[getter]
+    fn time_constant(&self) -> PyResult<f64> {
+        self.lock()?.time_constant_fs().map_err(to_py_err)
+    }
+    #[getter]
+    fn samples_canonical(&self) -> PyResult<bool> {
+        Ok(self.lock()?.samples_canonical())
+    }
+    fn __repr__(&self) -> PyResult<String> {
+        Ok(self.lock()?.to_string_repr())
+    }
+}
+
+#[pyclass(name = "BerendsenThermostat", extends = PyThermostat)]
+pub struct PyBerendsenThermostat;
+
+#[pymethods]
+impl PyBerendsenThermostat {
+    #[new]
+    #[pyo3(signature = (**kwargs))]
+    fn new(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<PyClassInitializer<Self>> {
+        let params = kwargs_to_value(kwargs)?;
+        let th = BerendsenThermostat::new(params).map_err(to_py_err)?;
+        Ok(PyClassInitializer::from(PyThermostat {
+            inner: Arc::new(Mutex::new(th)),
+        })
+        .add_subclass(Self))
+    }
+}
+
+#[pyclass(name = "Langevin", extends = PyThermostat)]
+pub struct PyLangevin;
+
+#[pymethods]
+impl PyLangevin {
+    #[new]
+    #[pyo3(signature = (**kwargs))]
+    fn new(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<PyClassInitializer<Self>> {
+        let params = kwargs_to_value(kwargs)?;
+        let th = LangevinThermostat::new(params).map_err(to_py_err)?;
+        Ok(PyClassInitializer::from(PyThermostat {
+            inner: Arc::new(Mutex::new(th)),
+        })
+        .add_subclass(Self))
+    }
+
+    #[getter]
+    fn friction(slf: PyRef<'_, Self>) -> PyResult<f64> {
+        let guard = slf.as_super().lock()?;
+        let l = guard
+            .as_any()
+            .downcast_ref::<LangevinThermostat>()
+            .ok_or_else(|| PyRuntimeError::new_err("not a LangevinThermostat"))?;
+        l.friction().map_err(to_py_err)
+    }
+
+    #[getter]
+    fn heat(slf: PyRef<'_, Self>) -> PyResult<f64> {
+        let guard = slf.as_super().lock()?;
+        let l = guard
+            .as_any()
+            .downcast_ref::<LangevinThermostat>()
+            .ok_or_else(|| PyRuntimeError::new_err("not a LangevinThermostat"))?;
+        Ok(l.heat())
+    }
+}
+
+#[pyclass(name = "Nose", extends = PyThermostat)]
+pub struct PyNose;
+
+#[pymethods]
+impl PyNose {
+    #[new]
+    #[pyo3(signature = (**kwargs))]
+    fn new(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<PyClassInitializer<Self>> {
+        let params = kwargs_to_value(kwargs)?;
+        let th = NoseThermostat::new(params).map_err(to_py_err)?;
+        Ok(PyClassInitializer::from(PyThermostat {
+            inner: Arc::new(Mutex::new(th)),
+        })
+        .add_subclass(Self))
+    }
+
+    #[getter]
+    fn s(slf: PyRef<'_, Self>) -> PyResult<f64> {
+        let guard = slf.as_super().lock()?;
+        let n = guard
+            .as_any()
+            .downcast_ref::<NoseThermostat>()
+            .ok_or_else(|| PyRuntimeError::new_err("not a NoseThermostat"))?;
+        Ok(n.s())
+    }
+
+    #[getter]
+    fn friction(slf: PyRef<'_, Self>) -> PyResult<f64> {
+        let guard = slf.as_super().lock()?;
+        let n = guard
+            .as_any()
+            .downcast_ref::<NoseThermostat>()
+            .ok_or_else(|| PyRuntimeError::new_err("not a NoseThermostat"))?;
+        Ok(n.friction())
+    }
+}
+
+#[pyclass(name = "NoseHoover", extends = PyThermostat)]
+pub struct PyNoseHoover;
+
+#[pymethods]
+impl PyNoseHoover {
+    #[new]
+    #[pyo3(signature = (**kwargs))]
+    fn new(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<PyClassInitializer<Self>> {
+        let params = kwargs_to_value(kwargs)?;
+        let th = NoseHooverThermostat::new(params).map_err(to_py_err)?;
+        Ok(PyClassInitializer::from(PyThermostat {
+            inner: Arc::new(Mutex::new(th)),
+        })
+        .add_subclass(Self))
+    }
+
+    #[getter]
+    fn chain_length(slf: PyRef<'_, Self>) -> PyResult<usize> {
+        let guard = slf.as_super().lock()?;
+        let nh = guard
+            .as_any()
+            .downcast_ref::<NoseHooverThermostat>()
+            .ok_or_else(|| PyRuntimeError::new_err("not a NoseHooverThermostat"))?;
+        nh.chain_length().map_err(to_py_err)
+    }
+
+    #[getter]
+    fn friction<'py>(
+        slf: PyRef<'_, Self>,
+        py: Python<'py>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let guard = slf.as_super().lock()?;
+        let nh = guard
+            .as_any()
+            .downcast_ref::<NoseHooverThermostat>()
+            .ok_or_else(|| PyRuntimeError::new_err("not a NoseHooverThermostat"))?;
+        Ok(vec_to_array1(py, nh.friction().to_vec()))
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (name, parameters=None))]
+fn make_thermostat(
+    py: Python<'_>,
+    name: &str,
+    parameters: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    let params = match parameters.filter(|o| !o.is_none()) {
+        Some(p) => py_to_value(p)?,
+        None => Value::default(),
+    };
+    match core_make_thermostat(name, params).map_err(to_py_err)? {
+        Some(th) => thermostat_arc_to_py(py, th),
+        None => Ok(py.None()),
+    }
+}
+
+#[pyfunction]
+fn thermostat_names() -> Vec<String> {
+    core_thermostat_names()
+}
+
+// ---------------------------------------------------------------------------
+// Barostats
+// ---------------------------------------------------------------------------
+
+#[pyclass(name = "Barostat", subclass, from_py_object)]
+#[derive(Clone)]
+pub struct PyBarostat {
+    pub inner: Arc<Mutex<dyn Barostat>>,
+}
+
+impl PyBarostat {
+    fn lock(&self) -> PyResult<std::sync::MutexGuard<'_, dyn Barostat + 'static>> {
+        self.inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("barostat mutex poisoned"))
+    }
+}
+
+pub fn barostat_arc_to_py(py: Python<'_>, bar: Arc<Mutex<dyn Barostat>>) -> PyResult<Py<PyAny>> {
+    enum Kind {
+        Berendsen,
+        ParrinelloRahman,
+        Base,
+    }
+    let kind = {
+        let guard = bar
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("barostat mutex poisoned"))?;
+        let any = guard.as_any();
+        if any.is::<BerendsenBarostat>() {
+            Kind::Berendsen
+        } else if any.is::<ParrinelloRahmanBarostat>() {
+            Kind::ParrinelloRahman
+        } else {
+            Kind::Base
+        }
+    };
+    let base = PyBarostat { inner: bar };
+    match kind {
+        Kind::Berendsen => Ok(
+            Bound::new(py, PyClassInitializer::from(base).add_subclass(PyBerendsenBarostat))?
+                .into_any()
+                .unbind(),
+        ),
+        Kind::ParrinelloRahman => Ok(Bound::new(
+            py,
+            PyClassInitializer::from(base).add_subclass(PyParrinelloRahman),
+        )?
+        .into_any()
+        .unbind()),
+        Kind::Base => Ok(Bound::new(py, base)?.into_any().unbind()),
+    }
+}
+
+#[pymethods]
+impl PyBarostat {
+    #[getter]
+    fn name(&self) -> PyResult<String> {
+        Ok(self.lock()?.name().to_string())
+    }
+    #[getter]
+    fn parameters(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let p = self.lock()?.parameters().clone();
+        value_to_py(py, &p)
+    }
+    #[getter]
+    fn time_constant(&self) -> PyResult<f64> {
+        self.lock()?.time_constant_fs().map_err(to_py_err)
+    }
+    #[getter]
+    fn is_isotropic(&self) -> PyResult<bool> {
+        self.lock()?.is_isotropic().map_err(to_py_err)
+    }
+    #[getter]
+    fn samples_isobaric(&self) -> PyResult<bool> {
+        Ok(self.lock()?.samples_isobaric())
+    }
+    fn __repr__(&self) -> PyResult<String> {
+        Ok(self.lock()?.to_string_repr())
+    }
+}
+
+#[pyclass(name = "BerendsenBarostat", extends = PyBarostat)]
+pub struct PyBerendsenBarostat;
+
+#[pymethods]
+impl PyBerendsenBarostat {
+    #[new]
+    #[pyo3(signature = (**kwargs))]
+    fn new(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<PyClassInitializer<Self>> {
+        let params = kwargs_to_value(kwargs)?;
+        let b = BerendsenBarostat::new(params).map_err(to_py_err)?;
+        Ok(PyClassInitializer::from(PyBarostat {
+            inner: Arc::new(Mutex::new(b)),
+        })
+        .add_subclass(Self))
+    }
+
+    #[getter]
+    fn compressibility(slf: PyRef<'_, Self>) -> PyResult<f64> {
+        let guard = slf.as_super().lock()?;
+        let b = guard
+            .as_any()
+            .downcast_ref::<BerendsenBarostat>()
+            .ok_or_else(|| PyRuntimeError::new_err("not a BerendsenBarostat"))?;
+        b.compressibility().map_err(to_py_err)
+    }
+}
+
+#[pyclass(name = "ParrinelloRahman", extends = PyBarostat)]
+pub struct PyParrinelloRahman;
+
+#[pymethods]
+impl PyParrinelloRahman {
+    #[new]
+    #[pyo3(signature = (**kwargs))]
+    fn new(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<PyClassInitializer<Self>> {
+        let params = kwargs_to_value(kwargs)?;
+        let b = ParrinelloRahmanBarostat::new(params).map_err(to_py_err)?;
+        Ok(PyClassInitializer::from(PyBarostat {
+            inner: Arc::new(Mutex::new(b)),
+        })
+        .add_subclass(Self))
+    }
+
+    #[getter]
+    fn strain_rate<'py>(
+        slf: PyRef<'_, Self>,
+        py: Python<'py>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let guard = slf.as_super().lock()?;
+        let pr = guard
+            .as_any()
+            .downcast_ref::<ParrinelloRahmanBarostat>()
+            .ok_or_else(|| PyRuntimeError::new_err("not a ParrinelloRahmanBarostat"))?;
+        Ok(mat3_to_array(py, pr.strain_rate()))
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (name, parameters=None))]
+fn make_barostat(
+    py: Python<'_>,
+    name: &str,
+    parameters: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    let params = match parameters.filter(|o| !o.is_none()) {
+        Some(p) => py_to_value(p)?,
+        None => Value::default(),
+    };
+    match core_make_barostat(name, params).map_err(to_py_err)? {
+        Some(bar) => barostat_arc_to_py(py, bar),
+        None => Ok(py.None()),
+    }
+}
+
+#[pyfunction]
+fn barostat_names() -> Vec<String> {
+    core_barostat_names()
+}
+
+// ---------------------------------------------------------------------------
+// Dynamics loop
+// ---------------------------------------------------------------------------
+
+#[pyclass(name = "Dynamics", from_py_object)]
+#[derive(Clone)]
+pub struct PyDynamics {
+    pub inner: Arc<Mutex<Dynamics>>,
+}
+
+impl PyDynamics {
+    fn lock(&self) -> PyResult<std::sync::MutexGuard<'_, Dynamics>> {
+        self.inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("dynamics mutex poisoned"))
+    }
+}
+
+#[pymethods]
+impl PyDynamics {
+    #[new]
+    #[pyo3(signature = (**kwargs))]
+    fn new(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+        let params = kwargs_to_value(kwargs)?;
+        let dyn_ = Dynamics::new(params).map_err(to_py_err)?;
+        Ok(Self {
+            inner: Arc::new(Mutex::new(dyn_)),
+        })
+    }
+
+    #[pyo3(signature = (atoms, steps=-1))]
+    fn run(&self, py: Python<'_>, atoms: &PyAtoms, steps: i32) -> PyResult<PyDynamicsResult> {
+        let dyn_arc = Arc::clone(&self.inner);
+        let mut working = atoms.to_core_cloned()?;
+        let res = py.detach(|| {
+            let mut guard = dyn_arc
+                .lock()
+                .map_err(|_| FastAtomsError::runtime("dynamics mutex poisoned"))?;
+            guard.run(&mut working, steps)
+        });
+        atoms.write_back(working)?;
+        if let Some(err) = take_stashed_py_err() {
+            return Err(err);
+        }
+        Ok(PyDynamicsResult {
+            inner: res.map_err(to_py_err)?,
+        })
+    }
+
+    fn step(&self, py: Python<'_>, atoms: &PyAtoms) -> PyResult<()> {
+        let dyn_arc = Arc::clone(&self.inner);
+        let mut working = atoms.to_core_cloned()?;
+        let res = py.detach(|| {
+            let mut guard = dyn_arc
+                .lock()
+                .map_err(|_| FastAtomsError::runtime("dynamics mutex poisoned"))?;
+            guard.step(&mut working)
+        });
+        atoms.write_back(working)?;
+        res.map_err(to_py_err)
+    }
+
+    fn prepare(&self, py: Python<'_>, atoms: &PyAtoms) -> PyResult<()> {
+        let dyn_arc = Arc::clone(&self.inner);
+        let mut working = atoms.to_core_cloned()?;
+        let res = py.detach(|| {
+            let mut guard = dyn_arc
+                .lock()
+                .map_err(|_| FastAtomsError::runtime("dynamics mutex poisoned"))?;
+            guard.prepare(&mut working)
+        });
+        atoms.write_back(working)?;
+        res.map_err(to_py_err)
+    }
+
+    fn sample(&self, py: Python<'_>, atoms: &PyAtoms) -> PyResult<PyDynamicsStep> {
+        let dyn_arc = Arc::clone(&self.inner);
+        let mut working = atoms.to_core_cloned()?;
+        let res = py.detach(|| {
+            let guard = dyn_arc
+                .lock()
+                .map_err(|_| FastAtomsError::runtime("dynamics mutex poisoned"))?;
+            guard.sample(&mut working)
+        });
+        atoms.write_back(working)?;
+        Ok(PyDynamicsStep {
+            inner: res.map_err(to_py_err)?,
+        })
+    }
+
+    #[getter]
+    fn integrator(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let opt = self.lock()?.integrator().cloned();
+        match opt {
+            Some(arc) => integrator_arc_to_py(py, arc),
+            None => Ok(py.None()),
+        }
+    }
+
+    #[setter]
+    fn set_integrator(&self, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let next = if value.is_none() {
+            None
+        } else if value.is_instance_of::<PyString>() {
+            let name: String = value.extract()?;
+            Some(core_make_integrator(&name).map_err(to_py_err)?)
+        } else {
+            let py_int: PyRef<'_, PyIntegrator> = value.extract()?;
+            Some(Arc::clone(&py_int.inner))
+        };
+        self.lock()?.set_integrator(next);
+        Ok(())
+    }
+
+    #[getter]
+    fn thermostat(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let opt = self.lock()?.thermostat().cloned();
+        match opt {
+            Some(arc) => thermostat_arc_to_py(py, arc),
+            None => Ok(py.None()),
+        }
+    }
+
+    #[setter]
+    fn set_thermostat(&self, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let next = if value.is_none() {
+            None
+        } else if value.is_instance_of::<PyString>() {
+            let name: String = value.extract()?;
+            core_make_thermostat(&name, Value::default()).map_err(to_py_err)?
+        } else {
+            let py_th: PyRef<'_, PyThermostat> = value.extract()?;
+            Some(Arc::clone(&py_th.inner))
+        };
+        self.lock()?.set_thermostat(next);
+        Ok(())
+    }
+
+    #[getter]
+    fn constraints(&self) -> PyResult<Option<PyConstraints>> {
+        let opt = self.lock()?.constraints().cloned();
+        Ok(opt.map(|arc| PyConstraints {
+            inner: (*arc).clone(),
+        }))
+    }
+
+    #[setter]
+    fn set_constraints(&self, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let next: Option<Arc<Constraints>> = if value.is_none() {
+            None
+        } else {
+            let py_c: PyRef<'_, PyConstraints> = value.extract()?;
+            Some(Arc::new(py_c.inner.clone()))
+        };
+        self.lock()?.set_constraints(next);
+        Ok(())
+    }
+
+    #[getter]
+    fn barostat(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let opt = self.lock()?.barostat().cloned();
+        match opt {
+            Some(arc) => barostat_arc_to_py(py, arc),
+            None => Ok(py.None()),
+        }
+    }
+
+    #[setter]
+    fn set_barostat(&self, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let next = if value.is_none() {
+            None
+        } else if value.is_instance_of::<PyString>() {
+            let name: String = value.extract()?;
+            core_make_barostat(&name, Value::default()).map_err(to_py_err)?
+        } else {
+            let py_b: PyRef<'_, PyBarostat> = value.extract()?;
+            Some(Arc::clone(&py_b.inner))
+        };
+        self.lock()?.set_barostat(next);
+        Ok(())
+    }
+
+    #[getter]
+    fn ensemble(&self) -> PyResult<&'static str> {
+        Ok(self.lock()?.ensemble())
+    }
+
+    #[getter]
+    fn parameters(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let p = self.lock()?.parameters().clone();
+        value_to_py(py, &p)
+    }
+
+    #[setter]
+    fn set_parameters(&self, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let v = py_to_value(value)?;
+        self.lock()?.set_parameters(v).map_err(to_py_err)
+    }
+
+    fn set(&self, key: String, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let v = py_to_value(value)?;
+        self.lock()?.set_parameter(key, v).map_err(to_py_err)
+    }
+
+    #[getter]
+    fn timestep(&self) -> PyResult<f64> {
+        self.lock()?.timestep_fs().map_err(to_py_err)
+    }
+    #[getter]
+    fn temperature(&self) -> PyResult<f64> {
+        self.lock()?.temperature().map_err(to_py_err)
+    }
+    #[getter]
+    fn pressure(&self) -> PyResult<f64> {
+        self.lock()?.pressure().map_err(to_py_err)
+    }
+    #[getter]
+    fn time(&self) -> PyResult<f64> {
+        Ok(self.lock()?.time_fs())
+    }
+
+    #[pyo3(signature = (callback, interval=1))]
+    fn attach(&self, callback: Py<PyAny>, interval: i32) -> PyResult<()> {
+        self.lock()?
+            .attach(
+                Box::new(move |atoms: &Atoms, step: &DynamicsStep| {
+                    Python::attach(|py| {
+                        let py_atoms = PyAtoms::from_core(atoms.clone());
+                        let py_step = PyDynamicsStep { inner: *step };
+                        match callback.bind(py).call1((py_atoms, py_step)) {
+                            Ok(ret) => {
+                                if ret.is_none() {
+                                    true
+                                } else {
+                                    match ret.extract::<bool>() {
+                                        Ok(flag) => flag,
+                                        Err(e) => {
+                                            stash_py_err(e);
+                                            false
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                stash_py_err(e);
+                                false
+                            }
+                        }
+                    })
+                }),
+                interval,
+            )
+            .map_err(to_py_err)
+    }
+
+    fn clear_callbacks(&self) -> PyResult<()> {
+        self.lock()?.clear_callbacks();
+        Ok(())
+    }
+
+    fn __repr__(&self) -> PyResult<String> {
+        Ok(self.lock()?.to_string_repr())
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (source=None, **kwargs))]
+fn make_dynamics(
+    source: Option<&Bound<'_, PyAny>>,
+    kwargs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<PyDynamics> {
+    let settings = kwargs_to_value(kwargs)?;
+    if let Some(src) = source.filter(|o| !o.is_none()) {
+        if let Ok(md_spec) = src.extract::<PyRef<'_, PyMolecularDynamicsParameters>>() {
+            let mut spec: MolecularDynamicsParameters = md_spec.inner.clone();
+            spec.parameters = merge_value_kwargs(spec.parameters, kwargs)?;
+            let dyn_ = make_dynamics_from_spec(&spec).map_err(to_py_err)?;
+            return Ok(PyDynamics {
+                inner: Arc::new(Mutex::new(dyn_)),
+            });
+        }
+        if let Ok(sim_spec) = src.extract::<PyRef<'_, PySimulationParameters>>() {
+            let mut sim: SimulationParameters = sim_spec.inner.clone();
+            sim.md.parameters = merge_value_kwargs(sim.md.parameters, kwargs)?;
+            let dyn_ = make_dynamics_from_simulation(&sim).map_err(to_py_err)?;
+            return Ok(PyDynamics {
+                inner: Arc::new(Mutex::new(dyn_)),
+            });
+        }
+        let base = py_to_value(src)?;
+        let merged = merge_value_kwargs(base, kwargs)?;
+        let dyn_ = core_make_dynamics(merged).map_err(to_py_err)?;
+        return Ok(PyDynamics {
+            inner: Arc::new(Mutex::new(dyn_)),
+        });
+    }
+    let dyn_ = core_make_dynamics(settings).map_err(to_py_err)?;
+    Ok(PyDynamics {
+        inner: Arc::new(Mutex::new(dyn_)),
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (atoms, steps, **kwargs))]
+pub fn run_md(
+    py: Python<'_>,
+    atoms: &PyAtoms,
+    steps: i32,
+    kwargs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<PyDynamicsResult> {
+    let params = kwargs_to_value(kwargs)?;
+    let mut dyn_ = Dynamics::new(params).map_err(to_py_err)?;
+    let mut working = atoms.to_core_cloned()?;
+    let res = py.detach(|| dyn_.run(&mut working, steps));
+    atoms.write_back(working)?;
+    Ok(PyDynamicsResult {
+        inner: res.map_err(to_py_err)?,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Velocities & observables
+// ---------------------------------------------------------------------------
+
+#[pyfunction]
+#[pyo3(signature = (atoms, temperature, seed=0, remove_center_of_mass=true, exact=true))]
+fn maxwell_boltzmann(
+    atoms: &PyAtoms,
+    temperature: f64,
+    seed: i64,
+    remove_center_of_mass: bool,
+    exact: bool,
+) -> PyResult<()> {
+    atoms.with_atoms_mut(|a| {
+        set_maxwell_boltzmann_velocities(a, temperature, seed, remove_center_of_mass, exact)
+            .map_err(to_py_err)
+    })?
+}
+
+#[pyfunction]
+fn rescale_to_temperature(
+    atoms: &PyAtoms,
+    temperature: f64,
+    degrees_of_freedom: i32,
+) -> PyResult<()> {
+    atoms.with_atoms_mut(|a| core_rescale_to_temperature(a, temperature, degrees_of_freedom))
+}
+
+#[pyfunction]
+#[pyo3(signature = (atoms, remove_center_of_mass=true))]
+fn momentum_degrees_of_freedom(atoms: &PyAtoms, remove_center_of_mass: bool) -> PyResult<i32> {
+    atoms.with_atoms(|a| core_momentum_degrees_of_freedom(a, remove_center_of_mass))
+}
+
+#[pyfunction]
+fn kinetic_stress<'py>(py: Python<'py>, atoms: &PyAtoms) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let m = atoms.with_atoms(core_kinetic_stress)?;
+    Ok(mat3_to_array(py, &m))
+}
+
+#[pyfunction]
+fn total_stress<'py>(py: Python<'py>, atoms: &PyAtoms) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let mut working = atoms.to_core_cloned()?;
+    let res = py.detach(|| core_total_stress(&mut working));
+    atoms.write_back(working)?;
+    let m = res.map_err(to_py_err)?;
+    Ok(mat3_to_array(py, &m))
+}
+
+#[pyfunction]
+fn instantaneous_pressure(py: Python<'_>, atoms: &PyAtoms) -> PyResult<f64> {
+    let mut working = atoms.to_core_cloned()?;
+    let res = py.detach(|| core_instantaneous_pressure(&mut working));
+    atoms.write_back(working)?;
+    res.map_err(to_py_err)
+}
+
+// ---------------------------------------------------------------------------
+// TrajectoryWriter
+// ---------------------------------------------------------------------------
+
+#[pyclass(name = "TrajectoryWriter")]
+pub struct PyTrajectoryWriter {
+    pub inner: Mutex<TrajectoryWriter>,
+}
+
+#[pymethods]
+impl PyTrajectoryWriter {
+    #[new]
+    #[pyo3(signature = (path, interval=1, velocities=true, forces=true, append=false))]
+    fn new(
+        path: String,
+        interval: i32,
+        velocities: bool,
+        forces: bool,
+        append: bool,
+    ) -> PyResult<Self> {
+        let options = TrajectoryOptions {
+            interval,
+            positions: true,
+            velocities,
+            forces,
+            append,
+        };
+        let writer = TrajectoryWriter::new(path, options).map_err(to_py_err)?;
+        Ok(Self {
+            inner: Mutex::new(writer),
+        })
+    }
+
+    fn write(&self, atoms: &PyAtoms, step: &PyDynamicsStep) -> PyResult<()> {
+        let snapshot = atoms.to_core_cloned()?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("trajectory writer mutex poisoned"))?;
+        guard.write(&snapshot, &step.inner).map_err(to_py_err)
+    }
+
+    #[getter]
+    fn frames_written(&self) -> PyResult<i32> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("trajectory writer mutex poisoned"))?;
+        Ok(guard.frames_written())
+    }
+
+    #[getter]
+    fn path(&self) -> PyResult<String> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("trajectory writer mutex poisoned"))?;
+        Ok(guard.path().to_string_lossy().into_owned())
+    }
+}
+
+pub fn run_atoms_md(
+    py: Python<'_>,
+    atoms: &PyAtoms,
+    steps: i32,
+    kwargs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<PyDynamicsResult> {
+    run_md(py, atoms, steps, kwargs)
+}
+
+pub fn run_deck_make_dynamics(
+    sim_orig: &SimulationParameters,
+    overrides: Option<&Bound<'_, PyDict>>,
+) -> PyResult<PyDynamics> {
+    let mut sim = sim_orig.clone();
+    sim.md.parameters = merge_value_kwargs(sim.md.parameters, overrides)?;
+    let dyn_ = make_dynamics_from_simulation(&sim).map_err(to_py_err)?;
+    Ok(PyDynamics {
+        inner: Arc::new(Mutex::new(dyn_)),
+    })
+}
+
+pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyDynamicsStopReason>()?;
+    m.add_class::<PyDynamicsStep>()?;
+    m.add_class::<PyDynamicsResult>()?;
+    m.add_class::<PyIntegrator>()?;
+    m.add_class::<PyEuler>()?;
+    m.add_class::<PyVelocityVerlet>()?;
+    m.add_class::<PyLeapfrog>()?;
+    m.add_function(wrap_pyfunction!(make_integrator, m)?)?;
+    m.add_function(wrap_pyfunction!(integrator_names, m)?)?;
+
+    m.add_class::<PyThermostat>()?;
+    m.add_class::<PyBerendsenThermostat>()?;
+    m.add_class::<PyLangevin>()?;
+    m.add_class::<PyNose>()?;
+    m.add_class::<PyNoseHoover>()?;
+    m.add_function(wrap_pyfunction!(make_thermostat, m)?)?;
+    m.add_function(wrap_pyfunction!(thermostat_names, m)?)?;
+
+    m.add_class::<PyBarostat>()?;
+    m.add_class::<PyBerendsenBarostat>()?;
+    m.add_class::<PyParrinelloRahman>()?;
+    m.add_function(wrap_pyfunction!(make_barostat, m)?)?;
+    m.add_function(wrap_pyfunction!(barostat_names, m)?)?;
+
+    m.add_class::<PyDynamics>()?;
+    m.add_function(wrap_pyfunction!(make_dynamics, m)?)?;
+    m.add_function(wrap_pyfunction!(run_md, m)?)?;
+
+    m.add_function(wrap_pyfunction!(maxwell_boltzmann, m)?)?;
+    m.add_function(wrap_pyfunction!(rescale_to_temperature, m)?)?;
+    m.add_function(wrap_pyfunction!(momentum_degrees_of_freedom, m)?)?;
+    m.add_function(wrap_pyfunction!(kinetic_stress, m)?)?;
+    m.add_function(wrap_pyfunction!(total_stress, m)?)?;
+    m.add_function(wrap_pyfunction!(instantaneous_pressure, m)?)?;
+
+    m.add_class::<PyTrajectoryWriter>()?;
+    Ok(())
+}

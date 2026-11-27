@@ -1,0 +1,20 @@
+[package]
+name = "fastatoms-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "_core"
+crate-type = ["cdylib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+fastatoms-core = { path = "../fastatoms-core" }
+pyo3 = { workspace = true }
+numpy.workspace = true
+ndarray.workspace = true
+nalgebra.workspace = true

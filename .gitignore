@@ -44,6 +44,7 @@
 # directories `include/fastatoms/build/` and `src/build/`, and new files there
 # are silently never committed.
 /build/
+/build_cpp/
 /Build/
 /build-*/
 
@@ -104,3 +105,12 @@ pt55_H_coverage.extxyz
 
 # Agent working notes (local only)
 CLAUDE.md
+
+
+.DS_Store
+python/.DS_Store
+tests/.DS_Store
+target/
+
+MIGRATION_PLAN.md
+MIGRATION_STATE.md

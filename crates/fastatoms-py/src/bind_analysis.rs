@@ -1,0 +1,505 @@
+use numpy::{PyArray1, PyArray2};
+use pyo3::exceptions::PyTypeError;
+use pyo3::prelude::*;
+use pyo3::types::PyString;
+
+use fastatoms_core::analysis::{
+    pressure_tensor as core_pressure_tensor, radial_distribution as core_radial_distribution,
+    radial_distribution_frames, structure_factor_debye as core_structure_factor_debye,
+    structure_factor_from_rdf as core_structure_factor_from_rdf,
+    structure_factor_reciprocal as core_structure_factor_reciprocal,
+    surface_tension as core_surface_tension,
+    surface_tension_from_pressures as core_surface_tension_from_pressures, RDFOptions,
+    RadialDistribution, RadialDistributionAccumulator, StructureFactor, StructureFactorOptions,
+    SurfaceTension, MILLI_NEWTON_PER_METRE,
+};
+use fastatoms_core::core::atoms::Atoms;
+use fastatoms_core::core::vec3::Mat3;
+use fastatoms_core::util::text::canonical_key;
+
+use crate::bind_atoms::PyAtoms;
+use crate::helpers::{
+    as_doubles_vec, extract_mat3, make_view_1d, mat3_to_array, to_py_err, AnalysisError,
+};
+
+fn parse_species_selection(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<String>> {
+    let Some(val) = obj.filter(|o| !o.is_none()) else {
+        return Ok(Vec::new());
+    };
+    if val.is_instance_of::<PyString>() {
+        let s: String = val.extract()?;
+        return Ok(if s.is_empty() { Vec::new() } else { vec![s] });
+    }
+    let mut out = Vec::new();
+    for item in val.try_iter()? {
+        out.push(item?.extract::<String>()?);
+    }
+    Ok(out)
+}
+
+fn extract_frames(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Atoms>> {
+    let mut frames = Vec::new();
+    for item in obj.try_iter()? {
+        let atom_ref = item?.extract::<PyRef<'_, PyAtoms>>()?;
+        frames.push(atom_ref.to_core_cloned()?);
+    }
+    Ok(frames)
+}
+
+#[pyclass(name = "RadialDistribution", from_py_object)]
+#[derive(Clone)]
+pub struct PyRadialDistribution {
+    pub inner: RadialDistribution,
+}
+
+#[pymethods]
+impl PyRadialDistribution {
+    #[getter]
+    fn r<'py>(slf: Bound<'py, Self>) -> Bound<'py, PyArray1<f64>> {
+        let borrow = slf.borrow();
+        let ptr = borrow.inner.r.as_ptr();
+        let len = borrow.inner.r.len();
+        drop(borrow);
+        unsafe { make_view_1d(ptr, len, slf.into_any(), false) }
+    }
+    #[getter]
+    fn g<'py>(slf: Bound<'py, Self>) -> Bound<'py, PyArray1<f64>> {
+        let borrow = slf.borrow();
+        let ptr = borrow.inner.g.as_ptr();
+        let len = borrow.inner.g.len();
+        drop(borrow);
+        unsafe { make_view_1d(ptr, len, slf.into_any(), false) }
+    }
+    #[getter]
+    fn counts<'py>(slf: Bound<'py, Self>) -> Bound<'py, PyArray1<f64>> {
+        let borrow = slf.borrow();
+        let ptr = borrow.inner.counts.as_ptr();
+        let len = borrow.inner.counts.len();
+        drop(borrow);
+        unsafe { make_view_1d(ptr, len, slf.into_any(), false) }
+    }
+    #[getter]
+    fn coordination<'py>(slf: Bound<'py, Self>) -> Bound<'py, PyArray1<f64>> {
+        let borrow = slf.borrow();
+        let ptr = borrow.inner.coordination.as_ptr();
+        let len = borrow.inner.coordination.len();
+        drop(borrow);
+        unsafe { make_view_1d(ptr, len, slf.into_any(), false) }
+    }
+    #[getter]
+    fn rmax(&self) -> f64 {
+        self.inner.rmax
+    }
+    #[getter]
+    fn bin_width(&self) -> f64 {
+        self.inner.bin_width
+    }
+    #[getter]
+    fn frames(&self) -> i32 {
+        self.inner.frames
+    }
+    #[getter]
+    fn first_atoms(&self) -> f64 {
+        self.inner.first_atoms
+    }
+    #[getter]
+    fn second_atoms(&self) -> f64 {
+        self.inner.second_atoms
+    }
+    #[getter]
+    fn density(&self) -> f64 {
+        self.inner.density
+    }
+    #[getter]
+    fn volume(&self) -> f64 {
+        self.inner.volume
+    }
+    #[getter]
+    fn reliable_rmax(&self) -> f64 {
+        self.inner.reliable_rmax
+    }
+    #[getter]
+    fn label(&self) -> &str {
+        &self.inner.label
+    }
+    fn __len__(&self) -> usize {
+        self.inner.size()
+    }
+    fn __repr__(&self) -> String {
+        self.inner.to_string_repr()
+    }
+}
+
+#[pyclass(name = "RadialDistributionAccumulator")]
+pub struct PyRadialDistributionAccumulator {
+    pub inner: RadialDistributionAccumulator,
+}
+
+#[pymethods]
+impl PyRadialDistributionAccumulator {
+    #[new]
+    #[pyo3(signature = (rmax=10.0, bins=200, first=None, second=None))]
+    fn new(
+        rmax: f64,
+        bins: i32,
+        first: Option<&Bound<'_, PyAny>>,
+        second: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let options = RDFOptions {
+            rmax,
+            bins,
+            first: parse_species_selection(first)?,
+            second: parse_species_selection(second)?,
+        };
+        let acc = RadialDistributionAccumulator::new(options).map_err(to_py_err)?;
+        Ok(Self { inner: acc })
+    }
+
+    #[getter]
+    fn frames(&self) -> i32 {
+        self.inner.frames()
+    }
+
+    fn add(&mut self, atoms: &PyAtoms) -> PyResult<()> {
+        let core = atoms.to_core_cloned()?;
+        self.inner.add(&core).map_err(to_py_err)
+    }
+
+    fn result(&self) -> PyResult<PyRadialDistribution> {
+        Ok(PyRadialDistribution {
+            inner: self.inner.result().map_err(to_py_err)?,
+        })
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (atoms_or_frames, rmax=10.0, bins=200, first=None, second=None))]
+fn radial_distribution(
+    py: Python<'_>,
+    atoms_or_frames: &Bound<'_, PyAny>,
+    rmax: f64,
+    bins: i32,
+    first: Option<&Bound<'_, PyAny>>,
+    second: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyRadialDistribution> {
+    let options = RDFOptions {
+        rmax,
+        bins,
+        first: parse_species_selection(first)?,
+        second: parse_species_selection(second)?,
+    };
+    if let Ok(atoms_ref) = atoms_or_frames.extract::<PyRef<'_, PyAtoms>>() {
+        let core = atoms_ref.to_core_cloned()?;
+        let rdf = py
+            .detach(|| core_radial_distribution(&core, options))
+            .map_err(to_py_err)?;
+        return Ok(PyRadialDistribution { inner: rdf });
+    }
+    let frames = extract_frames(atoms_or_frames)?;
+    let rdf = py
+        .detach(|| radial_distribution_frames(&frames, options))
+        .map_err(to_py_err)?;
+    Ok(PyRadialDistribution { inner: rdf })
+}
+
+#[pyclass(name = "StructureFactor", from_py_object)]
+#[derive(Clone)]
+pub struct PyStructureFactor {
+    pub inner: StructureFactor,
+}
+
+#[pymethods]
+impl PyStructureFactor {
+    #[getter]
+    fn q<'py>(slf: Bound<'py, Self>) -> Bound<'py, PyArray1<f64>> {
+        let borrow = slf.borrow();
+        let ptr = borrow.inner.q.as_ptr();
+        let len = borrow.inner.q.len();
+        drop(borrow);
+        unsafe { make_view_1d(ptr, len, slf.into_any(), false) }
+    }
+    #[getter]
+    fn s<'py>(slf: Bound<'py, Self>) -> Bound<'py, PyArray1<f64>> {
+        let borrow = slf.borrow();
+        let ptr = borrow.inner.s.as_ptr();
+        let len = borrow.inner.s.len();
+        drop(borrow);
+        unsafe { make_view_1d(ptr, len, slf.into_any(), false) }
+    }
+    #[getter]
+    fn weight<'py>(slf: Bound<'py, Self>) -> Bound<'py, PyArray1<f64>> {
+        let borrow = slf.borrow();
+        let ptr = borrow.inner.weight.as_ptr();
+        let len = borrow.inner.weight.len();
+        drop(borrow);
+        unsafe { make_view_1d(ptr, len, slf.into_any(), false) }
+    }
+    #[getter]
+    fn frames(&self) -> i32 {
+        self.inner.frames
+    }
+    #[getter]
+    fn method(&self) -> &str {
+        &self.inner.method
+    }
+    fn __len__(&self) -> usize {
+        self.inner.size()
+    }
+    fn __repr__(&self) -> String {
+        self.inner.to_string_repr()
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (frames, qmin=0.5, qmax=15.0, points=300, lorch=true, rmax=0.0))]
+fn structure_factor_debye(
+    py: Python<'_>,
+    frames: &Bound<'_, PyAny>,
+    qmin: f64,
+    qmax: f64,
+    points: i32,
+    lorch: bool,
+    rmax: f64,
+) -> PyResult<PyStructureFactor> {
+    let list = if let Ok(one) = frames.extract::<PyRef<'_, PyAtoms>>() {
+        vec![one.to_core_cloned()?]
+    } else {
+        extract_frames(frames)?
+    };
+    let options = StructureFactorOptions {
+        qmin,
+        qmax,
+        points,
+        lorch,
+        rmax,
+    };
+    let sf = py
+        .detach(|| core_structure_factor_debye(&list, options))
+        .map_err(to_py_err)?;
+    Ok(PyStructureFactor { inner: sf })
+}
+
+#[pyfunction]
+#[pyo3(signature = (rdf, qmin=0.5, qmax=15.0, points=300, lorch=true, rmax=0.0))]
+fn structure_factor_from_rdf(
+    py: Python<'_>,
+    rdf: &PyRadialDistribution,
+    qmin: f64,
+    qmax: f64,
+    points: i32,
+    lorch: bool,
+    rmax: f64,
+) -> PyResult<PyStructureFactor> {
+    let options = StructureFactorOptions {
+        qmin,
+        qmax,
+        points,
+        lorch,
+        rmax,
+    };
+    let rdf_clone = rdf.inner.clone();
+    let sf = py
+        .detach(|| core_structure_factor_from_rdf(&rdf_clone, options))
+        .map_err(to_py_err)?;
+    Ok(PyStructureFactor { inner: sf })
+}
+
+#[pyfunction]
+#[pyo3(signature = (frames, qmax=15.0, bins=300))]
+fn structure_factor_reciprocal(
+    py: Python<'_>,
+    frames: &Bound<'_, PyAny>,
+    qmax: f64,
+    bins: i32,
+) -> PyResult<PyStructureFactor> {
+    let list = if let Ok(one) = frames.extract::<PyRef<'_, PyAtoms>>() {
+        vec![one.to_core_cloned()?]
+    } else {
+        extract_frames(frames)?
+    };
+    let sf = py
+        .detach(|| core_structure_factor_reciprocal(&list, qmax, bins))
+        .map_err(to_py_err)?;
+    Ok(PyStructureFactor { inner: sf })
+}
+
+#[pyfunction]
+#[pyo3(signature = (source, method="debye", qmin=0.5, qmax=15.0, points=300, lorch=true, rmax=0.0))]
+fn structure_factor(
+    py: Python<'_>,
+    source: &Bound<'_, PyAny>,
+    method: &str,
+    qmin: f64,
+    qmax: f64,
+    points: i32,
+    lorch: bool,
+    rmax: f64,
+) -> PyResult<PyStructureFactor> {
+    let options = StructureFactorOptions {
+        qmin,
+        qmax,
+        points,
+        lorch,
+        rmax,
+    };
+    match canonical_key(method).as_str() {
+        "debye" => {
+            let list = if let Ok(one) = source.extract::<PyRef<'_, PyAtoms>>() {
+                vec![one.to_core_cloned()?]
+            } else {
+                extract_frames(source)?
+            };
+            let sf = py
+                .detach(|| core_structure_factor_debye(&list, options))
+                .map_err(to_py_err)?;
+            Ok(PyStructureFactor { inner: sf })
+        }
+        "reciprocal" => {
+            let list = if let Ok(one) = source.extract::<PyRef<'_, PyAtoms>>() {
+                vec![one.to_core_cloned()?]
+            } else {
+                extract_frames(source)?
+            };
+            let sf = py
+                .detach(|| core_structure_factor_reciprocal(&list, qmax, points))
+                .map_err(to_py_err)?;
+            Ok(PyStructureFactor { inner: sf })
+        }
+        "rdf" => {
+            if let Ok(rdf_ref) = source.extract::<PyRef<'_, PyRadialDistribution>>() {
+                let rdf_clone = rdf_ref.inner.clone();
+                let sf = py
+                    .detach(|| core_structure_factor_from_rdf(&rdf_clone, options))
+                    .map_err(to_py_err)?;
+                return Ok(PyStructureFactor { inner: sf });
+            }
+            Err(PyTypeError::new_err(
+                "structure_factor(method='rdf') expects a RadialDistribution object",
+            ))
+        }
+        _ => Err(AnalysisError::new_err(format!(
+            "'{}' is not a method for structure_factor; use 'debye', 'reciprocal' or 'rdf'",
+            method
+        ))),
+    }
+}
+
+#[pyclass(name = "SurfaceTension", from_py_object)]
+#[derive(Clone)]
+pub struct PySurfaceTension {
+    pub inner: SurfaceTension,
+}
+
+#[pymethods]
+impl PySurfaceTension {
+    #[getter]
+    fn gamma(&self) -> f64 {
+        self.inner.gamma
+    }
+    #[getter(gamma_mN_per_m)]
+    fn gamma_mn_per_m(&self) -> f64 {
+        self.inner.gamma_m_n_per_m
+    }
+    #[getter]
+    fn standard_error(&self) -> f64 {
+        self.inner.standard_error
+    }
+    #[getter(standard_error_mN_per_m)]
+    fn standard_error_mn_per_m(&self) -> f64 {
+        self.inner.standard_error_m_n_per_m
+    }
+    #[getter]
+    fn per_frame<'py>(slf: Bound<'py, Self>) -> Bound<'py, PyArray1<f64>> {
+        let borrow = slf.borrow();
+        let ptr = borrow.inner.per_frame.as_ptr();
+        let len = borrow.inner.per_frame.len();
+        drop(borrow);
+        unsafe { make_view_1d(ptr, len, slf.into_any(), false) }
+    }
+    #[getter]
+    fn mean_pressure<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
+        mat3_to_array(py, &self.inner.mean_pressure)
+    }
+    #[getter]
+    fn normal(&self) -> i32 {
+        self.inner.normal
+    }
+    #[getter]
+    fn frames(&self) -> i32 {
+        self.inner.frames
+    }
+    fn __repr__(&self) -> String {
+        self.inner.to_string_repr()
+    }
+}
+
+#[pyfunction]
+fn pressure_tensor<'py>(py: Python<'py>, atoms: &PyAtoms) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let mut working = atoms.to_core_cloned()?;
+    let res = py.detach(|| core_pressure_tensor(&mut working));
+    atoms.write_back(working)?;
+    let mat = res.map_err(to_py_err)?;
+    Ok(mat3_to_array(py, &mat))
+}
+
+#[pyfunction]
+#[pyo3(signature = (pressures, lengths, normal=2))]
+fn surface_tension_from_pressures(
+    pressures: &Bound<'_, PyAny>,
+    lengths: &Bound<'_, PyAny>,
+    normal: i32,
+) -> PyResult<PySurfaceTension> {
+    let mut mats: Vec<Mat3> = Vec::new();
+    for item in pressures.try_iter()? {
+        mats.push(extract_mat3(&item?)?);
+    }
+    let lens = as_doubles_vec(lengths, "lengths")?;
+    let st = core_surface_tension_from_pressures(&mats, &lens, normal).map_err(to_py_err)?;
+    Ok(PySurfaceTension { inner: st })
+}
+
+#[pyfunction]
+#[pyo3(signature = (frames, normal=2))]
+fn surface_tension(
+    py: Python<'_>,
+    frames: &Bound<'_, PyAny>,
+    normal: i32,
+) -> PyResult<PySurfaceTension> {
+    let mut list = if let Ok(one) = frames.extract::<PyRef<'_, PyAtoms>>() {
+        vec![one.to_core_cloned()?]
+    } else {
+        extract_frames(frames)?
+    };
+    let st = py
+        .detach(|| core_surface_tension(&mut list, normal))
+        .map_err(to_py_err)?;
+    Ok(PySurfaceTension { inner: st })
+}
+
+pub fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
+    let sub = PyModule::new(py, "analysis")?;
+    sub.add("mN_per_m", MILLI_NEWTON_PER_METRE)?;
+
+    sub.add_class::<PyRadialDistribution>()?;
+    sub.add_class::<PyRadialDistributionAccumulator>()?;
+    sub.add_function(wrap_pyfunction!(radial_distribution, &sub)?)?;
+    sub.add("rdf", sub.getattr("radial_distribution")?)?;
+
+    sub.add_class::<PyStructureFactor>()?;
+    sub.add_function(wrap_pyfunction!(structure_factor_debye, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(structure_factor_from_rdf, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(structure_factor_reciprocal, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(structure_factor, &sub)?)?;
+    sub.add("sq", sub.getattr("structure_factor")?)?;
+
+    sub.add_class::<PySurfaceTension>()?;
+    sub.add_function(wrap_pyfunction!(pressure_tensor, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(surface_tension_from_pressures, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(surface_tension, &sub)?)?;
+
+    parent.add_submodule(&sub)?;
+    let sys = py.import("sys")?;
+    let modules = sys.getattr("modules")?;
+    modules.set_item("fastatoms._core.analysis", &sub)?;
+    Ok(())
+}
