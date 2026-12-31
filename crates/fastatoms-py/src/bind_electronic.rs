@@ -601,6 +601,39 @@ fn bandpath_from_points(
     Ok(PyBandPath { inner: bp })
 }
 
+#[pyfunction]
+#[pyo3(signature = (energies_ev, tdf_s_m, chemical_potentials_ev, temperature_k, kappa_lattice_w_m_k=None))]
+fn compute_electronic_transport<'py>(
+    py: Python<'py>,
+    energies_ev: Vec<f64>,
+    tdf_s_m: Vec<f64>,
+    chemical_potentials_ev: Vec<f64>,
+    temperature_k: f64,
+    kappa_lattice_w_m_k: Option<f64>,
+) -> PyResult<Py<pyo3::types::PyDict>> {
+    let res = fastatoms_core::electronic::transport::compute_electronic_transport(
+        &energies_ev,
+        &tdf_s_m,
+        &chemical_potentials_ev,
+        temperature_k,
+        kappa_lattice_w_m_k,
+    )
+    .map_err(to_py_err)?;
+    let dict = pyo3::types::PyDict::new(py);
+    dict.set_item("temperature_k", res.temperature_k)?;
+    dict.set_item("chemical_potentials_ev", vec_to_array1(py, res.chemical_potentials_ev))?;
+    dict.set_item("conductivity_s_m", vec_to_array1(py, res.conductivity_s_m))?;
+    dict.set_item("seebeck_v_k", vec_to_array1(py, res.seebeck_v_k))?;
+    dict.set_item("kappa_e_w_m_k", vec_to_array1(py, res.kappa_e_w_m_k))?;
+    dict.set_item("power_factor_w_m_k2", vec_to_array1(py, res.power_factor_w_m_k2))?;
+    if let Some(zt) = res.zt {
+        dict.set_item("zt", vec_to_array1(py, zt))?;
+    } else {
+        dict.set_item("zt", py.None())?;
+    }
+    Ok(dict.unbind())
+}
+
 pub fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let sub = PyModule::new(py, "electronic")?;
 
@@ -625,6 +658,7 @@ pub fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
     sub.add_function(wrap_pyfunction!(default_path, &sub)?)?;
     sub.add_function(wrap_pyfunction!(bandpath, &sub)?)?;
     sub.add_function(wrap_pyfunction!(bandpath_from_points, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(compute_electronic_transport, &sub)?)?;
 
     parent.add_submodule(&sub)?;
     let sys = py.import("sys")?;

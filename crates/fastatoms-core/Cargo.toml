@@ -4,6 +4,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["full"]
+full = ["adsorption", "build", "globalopt", "md", "neb"]
+adsorption = []
+build = []
+globalopt = []
+md = []
+neb = []
+metal = ["dep:metal"]
+cuda = []
+
 [dependencies]
 nalgebra.workspace = true
 ndarray.workspace = true
@@ -21,6 +32,17 @@ memmap2.workspace = true
 rand.workspace = true
 rand_distr.workspace = true
 rand_mt.workspace = true
+thiserror = "2.0.28"
+quick-xml = "0.43.0"
+flate2 = "1.2.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+metal = { version = "0.31.0", optional = true }
 
 [dev-dependencies]
 approx.workspace = true
+criterion = "0.8.2"
+
+[[bench]]
+name = "core_benchmarks"
+harness = false

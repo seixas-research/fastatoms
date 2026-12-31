@@ -30,6 +30,8 @@ def test_ase_round_trip_preserves_everything():
     atoms.set_tags(list(range(8)))
     atoms.set_velocities(np.full((8, 3), 0.01))
     atoms.set_array("forces", np.arange(24, dtype=float).reshape(8, 3))
+    atoms.info["energy"] = -42.5
+    atoms.info["label"] = "si-diamond"
 
     back = fa.from_ase(fa.to_ase(atoms))
     assert back.get_positions() == pytest.approx(atoms.get_positions())
@@ -37,6 +39,9 @@ def test_ase_round_trip_preserves_everything():
     assert back.get_momenta() == pytest.approx(atoms.get_momenta())
     assert back.get_charges() == pytest.approx(atoms.get_charges())
     assert back.get_tags().tolist() == atoms.get_tags().tolist()
+    assert back.get_array("forces") == pytest.approx(atoms.get_array("forces"))
+    assert back.info["energy"] == pytest.approx(-42.5)
+    assert back.info["label"] == "si-diamond"
 
 
 def test_agrees_with_ase_on_distances():

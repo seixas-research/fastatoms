@@ -7,39 +7,52 @@
 [![Coverage](https://codecov.io/gh/seixas-research/fastatoms/branch/main/graph/badge.svg)](https://codecov.io/gh/seixas-research/fastatoms)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-> **A high-performance C++ core for atomistic simulations, driven from Python.**
+> **A high-performance Rust core for atomistic simulations, driven from Python and CLI.**
 
 ---
 
 ## Introduction
 
-FastAtoms is an atomistic simulation toolkit whose numerical work happens in
-C++ and whose interface looks like ASE. It is built on three commitments.
+FastAtoms is an atomistic simulation toolkit whose numerical engine is written
+in **Rust** (`fastatoms-core`) and whose Python interface (`fastatoms-py`,
+built with **PyO3** and **maturin**) feels native to ASE users. It is built on
+three commitments.
 
-**A C++ backend that does the work.** Every per-atom quantity is one contiguous
-`std::vector`, stored atom-major. The neighbour search bins atoms with a
-counting sort and is linear in the number of atoms — flat at about 0.5 µs per
-atom from 512 to 64,000 — releasing the GIL while it runs. Force kernels take
-raw pointers.
+**A Rust backend that does the work.** Core structures store per-atom data in
+contiguous buffers with `PositionSoA` (Structure-of-Arrays) kernels for
+SIMD-friendly force evaluation. The neighbour search uses a parallel (`rayon`)
+linked-cell list with **Verlet/skin caching** (`NeighborListCache`) — cutting
+MD and relaxation step time by up to **~25×** on large supercells (`32.1 ms`
+cold → `1.3 ms` cached at 10,976 atoms).
 
-**No external mathematical dependencies.** There is no BLAS, no LAPACK, no FFT
-library, no spglib. The optimizers, the eigensolvers, the Ewald summation, the
-space-group determination, the linear tetrahedron integration and the symmetry
-detection are all written here, from scratch. The only third-party libraries
-are yaml-cpp for the input format and pybind11 for the bindings — both resolved
-from the system when present and vendored only as a fallback, so a plain
-checkout builds as-is.
+**Pure Rust, self-contained algorithms.** Optimizers, eigensolvers, Ewald
+summation, space-group determination (1–230), linear tetrahedron DOS, symmetry
+detection, and DFT/MD/NEB/phonon workflows are all implemented in
+`fastatoms-core`. External crates are kept focused (`nalgebra`, `ndarray`,
+`rayon`, `serde`/`serde_yaml`/`serde_json`, `thiserror`, `quick-xml`, `flate2`,
+`memmap2`, `clap`, `criterion`).
 
-**A Python interface that costs nothing.** `atoms.positions` is a zero-copy
-numpy view straight into the C++ buffer; analysis results come back as
-read-only views onto the C++ storage rather than copies. A Python script drives
-the simulation without paying for the convenience.
+**Fast Python & CLI ergonomics.** `atoms.positions` and `atoms.numbers` expose
+zero-copy NumPy views backed by Rust storage, with `Atoms::generation()`
+tracking structural reallocations. Validated against **ASE 3.30.0** to machine
+precision (`3.7e-16` relative energy error), FastAtoms runs **45.9×–236.8×
+faster** with **2× lower import memory** and **11× lower working memory**.
+
+### Recent Live Benchmarks
+
+| Benchmark | FastAtoms | Reference | Speedup / Parity |
+| --- | ---: | ---: | --- |
+| **LJ Relaxation** (`256` Ar, `fmax=1e-6`) | Rust L-BFGS | ASE `LBFGS` | **236.8×** (`3.7e-16` rel `\|dE\|`) |
+| **MACE-MP-0 small** `L-BFGS` (`Si64`, `fmax=0.01`) | `0.811 s` (`6` steps) | ASE `1.845 s` (`15` steps) | **2.27×** (`\|dE\| = 0.00e+00 eV`) |
+| **MACE-MP-0 small** `Si2` phonons (`12×12×12` mesh) | `1.78 ms` (`4.35 ms` w/ DOS+TP) | — | `2` sym-reduced displacements |
+| **Metal GPU** LJ E+F (`10,648` Ar, Apple M3) | **`7.61 ms`** | `86.73 ms` (8-core `rayon`) | **11.39×** (`rel \|dE\| = 1.6e-7`) |
+| **Metal GPU** $g(r)$ hist (`10,648` Ar, Apple M3) | **`3.19 ms`** | `21.87 ms` (8-core `rayon`) | **6.86×** (`bin diff = 0`) |
 
 ```python
 import fastatoms as fa
 
 atoms = fa.build.diamond("Si", 5.43, cubic=True)
-atoms.positions += 0.01          # writes into the C++ buffer, no copy
+atoms.positions += 0.01          # writes into the Rust buffer, no copy
 print(atoms.get_space_group().hermann_mauguin)      # Fd-3m
 ```
 
@@ -47,21 +60,23 @@ print(atoms.get_space_group().hermann_mauguin)      # Fd-3m
 
 | Module | What it covers |
 | --- | --- |
-| **Calculators** | Lennard-Jones and a classical force field in C++; VASP, Quantum ESPRESSO and SIESTA through generated inputs and parsed output |
-| **Machine-learning potentials** | MACE, MatterSim, CHGNet, NequIP and Allegro, evaluated in-process through LibTorch or through a persistent worker |
+| **Calculators** | Parallel (`rayon`) Lennard-Jones with Verlet/skin caching + classical force field in Rust; VASP (`POSCAR`/`INCAR`/`KPOINTS`/`POTCAR` + `.gz`, `OUTCAR` via `memmap2`, `vasprun.xml` via `quick-xml`, `CONTCAR`, `Selective dynamics`), Quantum ESPRESSO (`pw.in`, `if_pos`, `data-file-schema.xml` via `quick-xml`, `pw.out`) and SIESTA (`.fdf`, `.XV` r/w, `.FORCE_STRESS`, `.FA`, `.EIG`). Supports `execution: local \| dry_run \| slurm` and `.fastatoms_meta.json` input-hash caching. |
+| **Machine-learning potentials** | MACE, MatterSim, CHGNet, NequIP and Allegro, evaluated through a persistent Python worker process (with pluggable backend trait) |
 | **Geometry optimizers** | Steepest descent, conjugate gradient, BFGS, L-BFGS and FIRE, with line searches and combined position–cell relaxation |
 | **Global optimization** | Basin hopping over the local minima, with Metropolis acceptance, adaptive steps and four kinds of Monte Carlo move |
 | **Molecular dynamics** | NVE, NVT and NPT; velocity Verlet, leapfrog and Euler; Berendsen, Langevin, Nosé and Nosé–Hoover thermostats; Berendsen and Parrinello–Rahman barostats |
 | **Constraints** | `FixAtoms`, `FixLine` and `FixPlane`, respected by every optimizer, integrator and band alike, with SHAKE/RATTLE for rigid geometry |
 | **Reaction paths** | NEB, climbing-image NEB and AutoNEB, with IDPP interpolation for starting bands |
-| **Phonons** | Harmonic phonons by finite displacements, with a symmetry-reduced displacement set and no Phonopy dependency |
-| **Classical force fields** | SPC and SPC/E rigid water, Ewald electrostatics, SHAKE and RATTLE |
+| **Phonons & thermal transport** | Pure-Rust harmonic phonons (no Phonopy/Phono3py dependency): supercells, symmetry-reduced displacements, `FC2`/`FC3`, `nalgebra`-backed Hermitian eigensolver, **Born–Huang rotational invariance + Huang conditions**, **3D & 2D Coulomb-truncated NAC**, **mode modulation / frozen phonons**, Blöchl tetrahedron DOS/PDOS, QHA (Birch–Murnaghan/Vinet/Murnaghan EOS, mode Grüneisen), IBZ-reduced RTA/LBTE & **Wigner thermal transport ($\kappa_L = \kappa_p + \kappa_c$)**, cumulative & spectral conductivity ($\kappa_{\text{cum}}(\Lambda)$, $\kappa(\omega)$) |
+| **Enhanced sampling & quantum nuclei** | Collective variables (`Distance`, `BondAngle`, `Coordination`), umbrella sampling + 1D WHAM, standard & well-tempered metadynamics, and Ring-Polymer / Path-Integral MD (`PIMD`) with exact normal-mode spring propagation |
+| **Classical & carbon force fields** | SPC and SPC/E rigid water, Ewald electrostatics, SHAKE/RATTLE, **Tersoff (1989)** carbon bond-order potential (graphene, CNTs, diamond), and **DREIDING/OPLS-AA Graphene Oxide** force field (`C–O–C` epoxide, `C–OH` hydroxyl) |
+| **GPU & parallelism** | Multi-threaded `rayon` CPU kernels + **Apple Silicon Metal GPU backend** (`--features metal`, zero-copy `StorageModeShared` MSL shaders for LJ E+F and $g(r)$ histograms, up to **11.4× faster** than 8-core CPU on Apple M3) + matching **CUDA** kernel interface (`--features cuda`) |
 | **Structure builders** | Bulk lattices, graphene and transition-metal dichalcogenides, nanotubes by (n, m), icosahedra, decahedra, cuboctahedra and Wulff constructions |
 | **Adsorption** | Atop, bridge, hollow and four-fold sites on nanoparticles and slabs, reduced to symmetry-distinct ones, with oriented molecular adsorbates and coverage series |
 | **Crystallographic symmetry** | Space groups 1–230 with derived Hermann–Mauguin symbols, Wyckoff positions, and primitive ↔ conventional cell standardization |
-| **Trajectory analysis** | Radial distribution functions, static structure factors by three routes, and interfacial tension from the pressure tensor |
-| **Electronic structure** | High-symmetry band paths, densities of state by linear tetrahedron and by smearing, direct and indirect band gaps |
-| **I/O** | Extended XYZ as the default format, plus a YAML input deck that describes a whole run |
+| **Analysis & diffraction** | Radial distribution functions, static structure factors, interfacial tension, **powder XRD simulation**, and **Steinhardt bond-orientational order parameters ($q_4, q_6$)** |
+| **Electronic structure & transport** | High-symmetry band paths, tetrahedron/smeared DOS, band gaps, and constant-relaxation-time **electronic Boltzmann transport** ($\sigma, S, \kappa_e, S^2\sigma, ZT$) |
+| **I/O** | Extended XYZ (default, `memmap2`), YAML (`WorkflowSchema` via `serde` + `deny_unknown_fields`), POSCAR/CONTCAR/XDATCAR/OUTCAR, CIF, LAMMPS data (`.lmp`, `.data`), PDB (`.pdb`), XCrySDen (`.xsf`), SIESTA `.XV`, and Quantum ESPRESSO `.pwi` |
 
 ## Installation
 
@@ -90,40 +105,29 @@ Or from a checkout, which builds the extension as part of the install:
 pip install .
 ```
 
-### From source with CMake
+### From source with Cargo & Maturin
 
-Requirements: a C++17 compiler, CMake ≥ 3.20, and Python ≥ 3.9 with numpy for
-the bindings. **yaml-cpp** and **pybind11** are found on the system if present
-and downloaded automatically otherwise.
-
-```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
-ctest --test-dir build --output-on-failure
-```
-
-The build tree is directly importable:
+Requirements: Rust toolchain (edition 2021), Python ≥ 3.9 with `numpy`, and
+`maturin`.
 
 ```sh
-PYTHONPATH=build/python python -c "import fastatoms; print(fastatoms.__version__)"
+# Rust core tests & criterion benchmarks
+cargo test -p fastatoms-core
+cargo bench -p fastatoms-core
+cargo run --release -p fastatoms-core --example bench_scaling
+
+# Unified CLI binary (`fastatoms info|convert|validate|run|slurm|interpolate`)
+cargo build --release -p fastatoms-cli
+
+# Python bindings (editable install in active conda/venv)
+conda activate fa_env
+maturin develop --release
+pytest
 ```
 
-#### Build options
-
-| Option | Default | Effect |
-| --- | --- | --- |
-| `FASTATOMS_BUILD_PYTHON` | `ON` | Build the pybind11 extension |
-| `FASTATOMS_BUILD_TESTS` | `ON` | Build the C++ test suite |
-| `FASTATOMS_BUILD_EXAMPLES` | `ON` | Build `fastatoms-run` and `fastatoms-interpolate` |
-| `FASTATOMS_ENABLE_OPENMP` | `ON` | Parallelise the neighbour search |
-| `FASTATOMS_ENABLE_NATIVE` | `OFF` | `-march=native`; faster, not portable |
-| `FASTATOMS_ENABLE_LTO` | `OFF` | Link-time optimisation in release builds |
-| `FASTATOMS_SHARED_CORE` | `OFF` | Build the core as a shared library |
-| `FASTATOMS_WITH_TORCH` | `OFF` | Evaluate machine-learning potentials in process |
-| `FASTATOMS_INSTALL` | `ON` | Generate install rules for the C++ library |
-
-Set `FETCHCONTENT_FULLY_DISCONNECTED=ON` to forbid downloads and require system
-dependencies.
+> **macOS arm64 note:** With `rustc 1.95` + Apple `ld-27200`, if Python 3.14
+> reports `mis-aligned LINKEDIT string pool` after `maturin develop --release`,
+> run `python scripts/fix_macos_so.py` to align and ad-hoc re-sign `_core*.so`.
 
 ## Quickstart
 
@@ -168,40 +172,70 @@ python python/examples/neb.py           # reaction paths and barriers
 python python/examples/phonons.py       # dispersions and densities of state
 ```
 
+## Benchmarks vs. ASE
+
+Validated head-to-head on **256 atoms fcc argon** (Lennard-Jones, `epsilon=0.0103 eV`,
+`sigma=3.4 Å`, `cutoff=8.5 Å`, Python 3.14, ASE 3.30.0, FastAtoms 0.2.5) via
+`python benchmarks/ase_comparison.py`:
+
+| Case | FastAtoms | ASE | Speedup | Working memory |
+| --- | ---: | ---: | ---: | ---: |
+| `single_point` (50 evals) | `0.0030 s` (`0.0597 ms/eval`) | `0.1909 s` (`3.8171 ms/eval`) | **63.9×** | `1.3 MB` vs `3.3 MB` |
+| `optimize` (L-BFGS matched) | `0.0045 s` (`0.0927 ms/eval`) | `0.2044 s` (`4.0086 ms/eval`) | **45.9×** | `2.3 MB` vs `21.2 MB` |
+| `md` (200 steps Velocity Verlet) | `0.0130 s` (`0.0646 ms/eval`) | `0.8009 s` (`3.9847 ms/eval`) | **61.7×** | `2.8 MB` vs `20.5 MB` |
+| `relax` (`fmax = 1e-6`) | `0.0028 s` (23 steps) | `0.6616 s` (162 steps) | **236.8×** | `1.9 MB` vs `21.8 MB` |
+| `relax` vs ASE + line search | `0.0028 s` (23 steps) | `0.4356 s` (59 steps) | **155.9×** | `1.9 MB` vs `20.8 MB` |
+
+Import baseline memory: **38.9 MB** (FastAtoms) vs **77.7 MB** (ASE).
+Single-point energy parity: **`3.7e-16` relative**.
+
 ## Layout
 
 ```
-include/fastatoms/     public headers (the C++ API)
-  adsorption/          sites (atop, bridge, hollow, four-fold), placement
-  build/               bulk, twod (graphene, TMDs), nanotube, cluster (Wulff)
-  globalopt/           basin_hopping
-  analysis/            rdf, structure_factor, surface_tension
-  electronic/          bandpath, bands, dos (tetrahedron and smearing)
-  symmetry/            pointgroup, spacegroup, standardize
-  core/                vec3, cell, atoms, constraints, neighbor_list, elements,
-                       units
-  io/                  extxyz (the default format), formats, parameters, yaml_input
-  calculators/         calculator, file_io_calculator, vasp, espresso, siesta,
-                       mlip (base), mlip_torch, mlip_worker, mlip_models
-  optimize/            optimizer, sd, cg, bfgs, lbfgs, fire, line_search, variables
-  forcefield/          topology, water (SPC, SPC/E, TIP3P), ewald, forcefield
-  md/                  dynamics, integrator, thermostat, barostat, trajectory,
-                       constraints (SHAKE/RATTLE)
-  phonon/              phonons, supercell, symmetry, force_constants, eigen
-  neb/                 neb, autoneb, idpp, registry
-  util/                process, text
-src/                   implementation
+crates/
+  fastatoms-core/          pure-Rust simulation engine
+    src/
+      adsorption/          sites (atop, bridge, hollow, four-fold), placement
+      analysis/            rdf, structure_factor, surface_tension
+      build/               bulk, twod (graphene, TMDs), nanotube, cluster (Wulff)
+      calculators/         calculator, execution (local/dry_run/slurm + cache),
+                           vasp, quantum_espresso, siesta, mlip, registry
+      core/                vec3, cell, atoms (builder + generation), constraints,
+                           neighbor_list (PositionSoA + NeighborListCache), elements, units
+      electronic/          bandpath, bands, dos (tetrahedron and smearing)
+      forcefield/          topology, water (SPC, SPC/E, TIP3P), ewald, forcefield
+      globalopt/           basin_hopping
+      io/                  extxyz, formats, lammps, pdb, xsf, cif, vasp, schema (serde)
+      md/                  dynamics, integrator, thermostat, barostat, trajectory, constraints
+      neb/                 neb, autoneb, idpp, registry
+      optimize/            optimizer, sd, cg, bfgs, lbfgs, fire, line_search, variables
+      phonon/              phonons, supercell, symmetry, force_constants, eigen
+      symmetry/            pointgroup, spacegroup, standardize
+      error.rs             FastAtomsError (thiserror)
+      util.rs              process execution, text parsing
+    benches/               criterion micro-benchmarks (`core_benchmarks.rs`)
+    examples/              `bench_scaling.rs`
+  fastatoms-cli/           unified `clap` CLI (`fastatoms`, `fastatoms-run`, `fastatoms-interpolate`)
+  fastatoms-py/            PyO3 + rust-numpy bindings (`_core` cdylib)
 python/
-  bindings/            pybind11 extension, one file per bound area
-  fastatoms/           the importable package (__init__.py)
-    mlip/              the model exporter and the potential worker
-  examples/            Python driver scripts
-tests/cpp, tests/python
-benchmarks/            head-to-head timing against ASE
-conda/                 conda recipe: meta.yaml, build.sh, bld.bat
-examples/              example YAML inputs, the `fastatoms-run` driver and
-                       `fastatoms-interpolate`
-cmake/                 dependency resolution and the installed package config
+  fastatoms/               package (`__init__.py`, `__init__.pyi`, `py.typed`, `mlip/`)
+  examples/                Python driver scripts
+scripts/                   `fix_macos_so.py` (macOS arm64 LINKEDIT alignment helper)
+tests/python/              pytest suite (567+ tests incl. ASE bridge & parity)
+benchmarks/                head-to-head timing against ASE (`ase_comparison.py`)
+conda/                     conda recipe: meta.yaml, build.sh, bld.bat
+examples/                  example YAML workflow decks
+```
+
+## Unified CLI
+
+```sh
+fastatoms info examples/silicon.yaml --cutoff 3.0
+fastatoms convert examples/silicon.yaml silicon.lmp
+fastatoms validate examples/dft_silicon.yaml
+fastatoms run examples/relax_argon.yaml
+fastatoms slurm "mpirun -np 16 vasp_std" -o submit.sh --partition compute --nodes 1
+fastatoms interpolate init.extxyz final.extxyz --idpp -n 7 -o band.extxyz
 ```
 
 ## Files
@@ -260,33 +294,29 @@ last digits do not matter.
 ### Trajectories
 
 Appending is what the format is for, and what molecular dynamics and geometry
-optimization need. The C++ writer holds the file open across frames:
+optimization need. The Rust writer holds the file open across frames:
 
-```cpp
-fastatoms::io::ExtxyzWriter writer("md.extxyz");
-for (...) {
-    writer.write(atoms, info);   // buffered, one open for the whole run
-}
+```rust
+let mut writer = fastatoms_core::io::extxyz::ExtxyzWriter::new("md.extxyz", Default::default())?;
+writer.write(&atoms, None)?;   // buffered, one open for the whole run
 ```
 
-Reading back does not require holding the file in memory. The reader maps it
-and hands out one frame at a time, and an index over the frame offsets makes
-`at(-1)` cheap on a file with a million of them:
+Reading back does not require holding the file in memory. The reader memory-maps
+it (`memmap2`) and hands out one frame at a time, and an index over the frame
+offsets makes `at(-1)` cheap on a file with a million of them:
 
-```cpp
-fastatoms::io::ExtxyzReader reader("md.extxyz");
-Atoms frame;
-while (reader.next(frame)) { ... }
-reader.size();       // frames, from one scan of the newlines
-reader.at(-1);       // the last
+```rust
+let mut reader = fastatoms_core::io::extxyz::ExtxyzReader::new("md.extxyz")?;
+let count = reader.size()?;    // frames, from one scan of the newlines
+let last = reader.at(-1)?;     // the last frame
 ```
 
 ### Speed
 
-The reader maps the file rather than copying it, scans with pointers rather
-than streams, and converts with `std::from_chars`, which neither allocates nor
-consults the locale. Measured on one frame of a million argon atoms with
-forces, 51 MB, on an Apple M-series laptop:
+The reader memory-maps the file rather than copying it and scans raw bytes
+directly with zero per-line stream allocation, writing exact shortest decimals
+via `ryu`/`itoa`. Measured on one frame of a million argon atoms with forces,
+51 MB, on an Apple M-series laptop:
 
 | | throughput |
 | --- | ---: |
@@ -587,7 +617,7 @@ sq  = fa.analysis.structure_factor(frames)
 gamma = fa.analysis.surface_tension(frames)
 ```
 
-Every array comes back as a **zero-copy read-only numpy view** onto the C++
+Every array comes back as a **zero-copy read-only numpy view** onto the Rust
 storage, with the owning object as the array's base — `rdf.g.base is rdf`.
 Nothing is copied on the way out, and nothing can outlive its storage.
 

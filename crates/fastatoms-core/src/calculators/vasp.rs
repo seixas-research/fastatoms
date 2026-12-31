@@ -31,6 +31,9 @@ static RESERVED_KEYS: Lazy<HashSet<&'static str>> = Lazy::new(|| {
         "setups",
         "write_potcar",
         "direct",
+        "execution",
+        "use_cache",
+        "job_name",
     ]
     .into_iter()
     .collect()
@@ -148,19 +151,38 @@ impl VaspCalculator {
         }
         out.push('\n');
 
+        let selective = atoms.has_constraints();
+        if selective {
+            out.push_str("Selective dynamics\n");
+        }
         out.push_str(if direct { "Direct\n" } else { "Cartesian\n" });
         let coords = if direct {
             atoms.scaled_positions(false)?
         } else {
             atoms.positions().to_vec()
         };
+        let free_flags = if selective {
+            free_axis_flags(atoms)
+        } else {
+            Vec::new()
+        };
         for &index in &layout.order {
             out.push_str(&format!(
-                "  {}{}{}\n",
+                "  {}{}{}",
                 format_coordinate(coords[3 * index]),
                 format_coordinate(coords[3 * index + 1]),
                 format_coordinate(coords[3 * index + 2])
             ));
+            if selective {
+                let f = free_flags[index];
+                out.push_str(&format!(
+                    "   {} {} {}",
+                    if f[0] { "T" } else { "F" },
+                    if f[1] { "T" } else { "F" },
+                    if f[2] { "T" } else { "F" }
+                ));
+            }
+            out.push('\n');
         }
         Ok(out)
     }
@@ -332,24 +354,37 @@ impl VaspCalculator {
                 PathBuf::from(&root).join(&flavour).join(&folder).join("POTCAR"),
                 PathBuf::from(&root).join(&folder).join("POTCAR"),
             ];
-            let found = candidates.iter().find(|c| c.is_file());
-            let Some(found_path) = found else {
-                let mut tried = String::new();
-                for c in &candidates {
-                    tried.push_str(&format!("\n    {}", c.display()));
-                    for suffix in [".gz", ".Z", ".bz2"] {
-                        let compressed = PathBuf::from(format!("{}{}", c.display(), suffix));
-                        if compressed.exists() {
-                            tried.push_str(&format!(
-                                "  (found {} - FastAtoms reads plain POTCAR files, please decompress it)",
-                                compressed.display()
-                            ));
-                        }
+            let found_plain = candidates.iter().find(|c| c.is_file());
+            let potcar_text = if let Some(found_path) = found_plain {
+                read_text_file(found_path)?
+            } else {
+                let gz_candidates = [
+                    PathBuf::from(&root).join(&flavour).join(&folder).join("POTCAR.gz"),
+                    PathBuf::from(&root).join(&folder).join("POTCAR.gz"),
+                ];
+                if let Some(gz_path) = gz_candidates.iter().find(|c| c.is_file()) {
+                    use std::io::Read;
+                    let file = fs::File::open(gz_path).map_err(|e| {
+                        self.fail(&format!("cannot open '{}': {}", gz_path.display(), e))
+                    })?;
+                    let mut decoder = flate2::read::GzDecoder::new(file);
+                    let mut decoded = String::new();
+                    decoder.read_to_string(&mut decoded).map_err(|e| {
+                        self.fail(&format!("cannot decompress '{}': {}", gz_path.display(), e))
+                    })?;
+                    decoded
+                } else {
+                    let mut tried = String::new();
+                    for c in &candidates {
+                        tried.push_str(&format!("\n    {}", c.display()));
                     }
+                    for c in &gz_candidates {
+                        tried.push_str(&format!("\n    {}", c.display()));
+                    }
+                    return Err(self.fail(&format!("no POTCAR found for {}; tried:{}", symbol, tried)));
                 }
-                return Err(self.fail(&format!("no POTCAR found for {}; tried:{}", symbol, tried)));
             };
-            combined.push_str(&read_text_file(found_path)?);
+            combined.push_str(&potcar_text);
             if !combined.is_empty() && !combined.ends_with('\n') {
                 combined.push('\n');
             }
@@ -460,6 +495,252 @@ impl VaspCalculator {
     }
 }
 
+/// Compute per-atom `[x, y, z]` freedom flags from `FixAtoms` and
+/// axis-aligned `FixLine` / `FixPlane` constraints.
+pub fn free_axis_flags(atoms: &Atoms) -> Vec<[bool; 3]> {
+    use crate::core::constraints::{Constraint, FixAtoms, FixLine, FixPlane};
+
+    let mut flags = vec![[true, true, true]; atoms.size()];
+    for c in atoms.constraints() {
+        let any = c.as_any();
+        if let Some(fix) = any.downcast_ref::<FixAtoms>() {
+            for &i in fix.indices() {
+                if i < flags.len() {
+                    flags[i] = [false, false, false];
+                }
+            }
+        } else if let Some(line) = any.downcast_ref::<FixLine>() {
+            let d = line.direction().normalized();
+            let axis = [d.x.abs() > 0.999999, d.y.abs() > 0.999999, d.z.abs() > 0.999999];
+            if axis[0] || axis[1] || axis[2] {
+                for &i in line.indices() {
+                    if i < flags.len() {
+                        for k in 0..3 {
+                            flags[i][k] &= axis[k];
+                        }
+                    }
+                }
+            }
+        } else if let Some(plane) = any.downcast_ref::<FixPlane>() {
+            let n = plane.normal().normalized();
+            for &i in plane.indices() {
+                if i < flags.len() {
+                    if n.x.abs() > 0.999999 {
+                        flags[i][0] = false;
+                    } else if n.y.abs() > 0.999999 {
+                        flags[i][1] = false;
+                    } else if n.z.abs() > 0.999999 {
+                        flags[i][2] = false;
+                    }
+                }
+            }
+        }
+    }
+    flags
+}
+
+/// Parse a VASP `CONTCAR` (identical format to `POSCAR`) into [`Atoms`].
+pub fn parse_contcar(text: &str) -> Result<Atoms> {
+    crate::io::vasp::parse_poscar(text, "CONTCAR")
+}
+
+/// Read a VASP `CONTCAR` from disk.
+pub fn read_contcar(path: &Path) -> Result<Atoms> {
+    parse_contcar(&read_text_file(path)?)
+}
+
+impl VaspCalculator {
+    /// Read `CONTCAR` from `directory` and reorder atoms back to the caller's
+    /// original indexing if `self.order` was recorded during `write_input`.
+    pub fn read_relaxed_structure(&self, directory: &Path) -> Result<Atoms> {
+        let contcar = directory.join("CONTCAR");
+        let parsed = read_contcar(&contcar)?;
+        if self.order.is_empty() || self.order.len() != parsed.size() {
+            return Ok(parsed);
+        }
+        let n = parsed.size();
+        let mut numbers = vec![0i32; n];
+        let mut positions = vec![0.0f64; 3 * n];
+        for (row, &target) in self.order.iter().enumerate() {
+            numbers[target] = parsed.number(row);
+            positions[3 * target] = parsed.positions()[3 * row];
+            positions[3 * target + 1] = parsed.positions()[3 * row + 1];
+            positions[3 * target + 2] = parsed.positions()[3 * row + 2];
+        }
+        Atoms::new(numbers, positions, *parsed.cell())
+    }
+}
+
+/// Streaming `quick-xml` parser for VASP `vasprun.xml`.
+///
+/// Extracts the last `<calculation>` block's `e_wo_entrp` (energy),
+/// `e_fr_energy` (free energy), `<varray name="forces">`,
+/// `<varray name="stress">`, and `efermi`.
+pub fn parse_vasprun_xml(xml: &str) -> Result<Results> {
+    use quick_xml::events::Event;
+    use quick_xml::{Reader, XmlVersion};
+
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+
+    let mut results = Results::default();
+    let mut efermi: Option<f64> = None;
+
+    let mut in_calc = false;
+    let mut cur_varray = String::new();
+    let mut cur_item_name = String::new();
+    let mut in_v = false;
+    let mut cur_forces: Vec<f64> = Vec::new();
+    let mut cur_stress: Vec<Vec<f64>> = Vec::new();
+    let mut cur_energy: Option<f64> = None;
+    let mut cur_free_energy: Option<f64> = None;
+    let mut cur_efermi: Option<f64> = None;
+    let mut buf = Vec::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => match e.name().as_ref() {
+                "calculation" => {
+                    in_calc = true;
+                    cur_forces.clear();
+                    cur_stress.clear();
+                    cur_energy = None;
+                    cur_free_energy = None;
+                    cur_efermi = None;
+                }
+                "varray" if in_calc => {
+                    cur_varray.clear();
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == "name" {
+                            if let Ok(v) = attr.normalized_value(XmlVersion::Implicit1_0) {
+                                cur_varray = v.into_owned();
+                            }
+                        }
+                    }
+                }
+                "i" if in_calc => {
+                    cur_item_name.clear();
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == "name" {
+                            if let Ok(v) = attr.normalized_value(XmlVersion::Implicit1_0) {
+                                cur_item_name = v.into_owned();
+                            }
+                        }
+                    }
+                }
+                "v" if in_calc => {
+                    in_v = true;
+                }
+                _ => {}
+            },
+            Ok(Event::Text(t)) if in_calc => {
+                let txt = t.xml_content(XmlVersion::Implicit1_0);
+                {
+                    if in_v {
+                        let vals = scan_numbers(&txt);
+                        if cur_varray == "forces" && vals.len() >= 3 {
+                            cur_forces.extend_from_slice(&[vals[0], vals[1], vals[2]]);
+                        } else if cur_varray == "stress" && vals.len() >= 3 {
+                            cur_stress.push(vec![vals[0], vals[1], vals[2]]);
+                        }
+                    } else if !cur_item_name.is_empty() {
+                        if let Ok(val) = txt.trim().parse::<f64>() {
+                            match cur_item_name.as_str() {
+                                "e_wo_entrp" => cur_energy = Some(val),
+                                "e_0_energy" if cur_energy.is_none() => cur_energy = Some(val),
+                                "e_fr_energy" => cur_free_energy = Some(val),
+                                "efermi" => cur_efermi = Some(val),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(e)) => match e.name().as_ref() {
+                "v" => in_v = false,
+                "i" => cur_item_name.clear(),
+                "varray" => cur_varray.clear(),
+                "calculation" => {
+                    in_calc = false;
+                    results.energy = cur_energy.or(cur_free_energy);
+                    results.free_energy = cur_free_energy.or(cur_energy);
+                    if !cur_forces.is_empty() {
+                        results.forces = cur_forces.clone();
+                    }
+                    if cur_stress.len() == 3 {
+                        let scale = -0.1 * units::GPa;
+                        results.stress = Some([
+                            cur_stress[0][0] * scale,
+                            cur_stress[1][1] * scale,
+                            cur_stress[2][2] * scale,
+                            0.5 * (cur_stress[1][2] + cur_stress[2][1]) * scale,
+                            0.5 * (cur_stress[0][2] + cur_stress[2][0]) * scale,
+                            0.5 * (cur_stress[0][1] + cur_stress[1][0]) * scale,
+                        ]);
+                    }
+                    if cur_efermi.is_some() {
+                        efermi = cur_efermi;
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) => break,
+            Err(e) => {
+                return Err(FastAtomsError::calculator(format!(
+                    "vasprun.xml parse error: {}",
+                    e
+                )));
+            }
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    let mut extra = Value::empty_map();
+    if let Some(ef) = efermi {
+        extra.insert("fermi_energy".to_string(), Value::Float(ef))?;
+    }
+    extra.insert(
+        "source".to_string(),
+        Value::String("vasprun.xml".to_string()),
+    )?;
+    results.extra = extra;
+    Ok(results)
+}
+
+/// Read and parse a VASP `OUTCAR` file using `memmap2` for large files.
+///
+/// For files larger than 16 MiB, scans only the trailing 16 MiB window (which
+/// contains the final ionic step's energy, forces, stress, Fermi energy, and
+/// convergence banner) without loading the entire multi-GB log into memory.
+pub fn read_outcar_tail(path: &Path) -> Result<Results> {
+    use memmap2::Mmap;
+    const WINDOW_BYTES: usize = 16 * 1024 * 1024;
+
+    let file = fs::File::open(path).map_err(|e| {
+        FastAtomsError::calculator(format!("vasp: cannot open '{}': {}", path.display(), e))
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        FastAtomsError::calculator(format!("vasp: cannot stat '{}': {}", path.display(), e))
+    })?;
+    if meta.len() == 0 {
+        return Ok(Results::default());
+    }
+    let mmap = unsafe { Mmap::map(&file) }.map_err(|e| {
+        FastAtomsError::calculator(format!("vasp: cannot mmap '{}': {}", path.display(), e))
+    })?;
+    let mut start = mmap.len().saturating_sub(WINDOW_BYTES);
+    if start > 0 {
+        // Advance past any partial leading line so we never start mid-line or mid-UTF-8 char.
+        if let Some(rel_nl) = mmap[start..].iter().position(|&b| b == b'\n') {
+            start += rel_nl + 1;
+        }
+    }
+    let slice = &mmap[start..];
+    let text = String::from_utf8_lossy(slice);
+    VaspCalculator::parse_outcar(&text)
+}
+
 impl Calculator for VaspCalculator {
     fn name(&self) -> &str {
         "vasp"
@@ -498,6 +779,17 @@ impl Calculator for VaspCalculator {
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         Some(self)
     }
+
+    fn clone_for_directory(
+        &self,
+        subdir: Option<&Path>,
+    ) -> Result<Option<Box<dyn Calculator>>> {
+        let mut params = self.parameters().clone();
+        if let Some(dir) = subdir {
+            params.insert("directory".to_string(), Value::String(dir.display().to_string()))?;
+        }
+        Ok(Some(Box::new(VaspCalculator::new(params)?)))
+    }
 }
 
 impl FileIOBackend for VaspCalculator {
@@ -520,6 +812,12 @@ impl FileIOBackend for VaspCalculator {
 
     fn set_last_process(&mut self, result: ProcessResult) {
         self.last_process = result;
+    }
+
+    fn prepare_parse(&mut self, atoms: &Atoms) -> Result<()> {
+        let layout = vasp_species_layout(atoms)?;
+        self.order = layout.order;
+        Ok(())
     }
 
     fn write_input(
@@ -546,20 +844,23 @@ impl FileIOBackend for VaspCalculator {
 
     fn parse_output(&mut self, directory: &Path) -> Result<()> {
         let outcar = directory.join("OUTCAR");
-        if !outcar.is_file() {
+        let vasprun = directory.join("vasprun.xml");
+        let mut parsed = if outcar.is_file() {
+            read_outcar_tail(&outcar)?
+        } else if vasprun.is_file() {
+            parse_vasprun_xml(&read_text_file(&vasprun)?)?
+        } else {
             return Err(FastAtomsError::calculator(format!(
-                "{}: no OUTCAR in '{}'; the run may not have started",
+                "{}: neither OUTCAR nor vasprun.xml found in '{}'; the run may not have started",
                 self.name(),
                 abs_path_string(directory)
             )));
-        }
-
-        let mut parsed = Self::parse_outcar(&read_text_file(&outcar)?)?;
+        };
         if parsed.energy.is_none() {
             return Err(FastAtomsError::calculator(format!(
-                "{}: OUTCAR contains no total energy; the run probably failed - see '{}'",
+                "{}: output contains no total energy; the run probably failed - see '{}'",
                 self.name(),
-                abs_path_string(&outcar)
+                abs_path_string(directory)
             )));
         }
 
@@ -575,5 +876,155 @@ impl FileIOBackend for VaspCalculator {
 
         self.state.results = parsed;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::cell::Cell;
+    use crate::core::constraints::{FixAtoms, FixLine, FixPlane};
+    use crate::core::vec3::Vec3;
+    use std::sync::Arc;
+
+    #[test]
+    fn poscar_writes_selective_dynamics_and_contcar_round_trips() {
+        let mut atoms = Atoms::from_symbols(
+            &["Si".into(), "Si".into(), "Si".into()],
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+            Cell::cubic(5.43),
+        )
+        .unwrap();
+        atoms
+            .set_constraints(vec![
+                Arc::new(FixAtoms::new(vec![0])),
+                Arc::new(FixLine::new(vec![1], Vec3::new(0.0, 0.0, 1.0)).unwrap()),
+                Arc::new(FixPlane::new(vec![2], Vec3::new(0.0, 1.0, 0.0)).unwrap()),
+            ])
+            .unwrap();
+
+        let calc = VaspCalculator::default();
+        let layout = vasp_species_layout(&atoms).unwrap();
+        let text = calc.poscar_string(&atoms, &layout).unwrap();
+        assert!(text.contains("Selective dynamics"));
+        assert!(text.contains("F F F"));
+        assert!(text.contains("F F T"));
+        assert!(text.contains("T F T"));
+
+        let back = parse_contcar(&text).unwrap();
+        assert_eq!(back.size(), 3);
+        assert_eq!(back.formula(), "Si3");
+    }
+
+    #[test]
+    fn parses_vasprun_xml_last_calculation() {
+        let xml = r#"
+<modeling>
+  <calculation>
+    <energy>
+      <i name="e_fr_energy">-10.0</i>
+      <i name="e_wo_entrp">-9.9</i>
+    </energy>
+  </calculation>
+  <calculation>
+    <dos><i name="efermi">5.25</i></dos>
+    <varray name="forces">
+      <v>0.10 -0.20 0.30</v>
+      <v>-0.10 0.20 -0.30</v>
+    </varray>
+    <varray name="stress">
+      <v>1.0 0.0 0.0</v>
+      <v>0.0 2.0 0.0</v>
+      <v>0.0 0.0 3.0</v>
+    </varray>
+    <energy>
+      <i name="e_fr_energy">-11.5</i>
+      <i name="e_wo_entrp">-11.4</i>
+    </energy>
+  </calculation>
+</modeling>
+"#;
+        let res = parse_vasprun_xml(xml).unwrap();
+        approx::assert_abs_diff_eq!(res.energy.unwrap(), -11.4, epsilon = 1e-12);
+        approx::assert_abs_diff_eq!(res.free_energy.unwrap(), -11.5, epsilon = 1e-12);
+        assert_eq!(res.forces.len(), 6);
+        approx::assert_abs_diff_eq!(res.forces[0], 0.10, epsilon = 1e-12);
+        assert!(res.stress.is_some());
+        approx::assert_abs_diff_eq!(
+            res.extra.find("fermi_energy").unwrap().as_double().unwrap(),
+            5.25,
+            epsilon = 1e-12
+        );
+    }
+
+    #[test]
+    fn vasp_reserved_keys_do_not_leak_and_cache_hit_preserves_force_order() {
+        let dir = std::env::temp_dir().join(format!("fa_vasp_cache_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Interleaved species: H(0), O(1), H(2) -> POSCAR order is H(0), H(2), O(1).
+        let atoms = Atoms::from_symbols(
+            &["H".into(), "O".into(), "H".into()],
+            vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0],
+            Cell::cubic(10.0),
+        )
+        .unwrap();
+
+        let mut params = Value::empty_map();
+        params
+            .insert("directory".to_string(), Value::String(dir.display().to_string()))
+            .unwrap();
+        params
+            .insert("execution".to_string(), Value::String("local".to_string()))
+            .unwrap();
+        params.insert("use_cache".to_string(), Value::Bool(true)).unwrap();
+        params
+            .insert("job_name".to_string(), Value::String("water-test".to_string()))
+            .unwrap();
+        let mut calc = VaspCalculator::new(params).unwrap();
+
+        // 1. INCAR must not contain leaked execution/use_cache/job_name keys.
+        let incar = calc.incar_string(&[Property::Energy, Property::Forces]).unwrap();
+        assert!(!incar.contains("EXECUTION"));
+        assert!(!incar.contains("USE_CACHE"));
+        assert!(!incar.contains("JOB_NAME"));
+
+        // 2. Seed a cached vasprun.xml + matching CacheMetadata with forces in POSCAR order
+        //    (row 0 -> atom 0 [H], row 1 -> atom 2 [H], row 2 -> atom 1 [O]).
+        let xml = r#"<modeling><calculation>
+  <varray name="forces">
+    <v>1.0 0.0 0.0</v>
+    <v>3.0 0.0 0.0</v>
+    <v>2.0 0.0 0.0</v>
+  </varray>
+  <energy><i name="e_fr_energy">-14.0</i><i name="e_wo_entrp">-14.0</i></energy>
+</calculation></modeling>"#;
+        fs::write(dir.join("vasprun.xml"), xml).unwrap();
+        let props = [Property::Energy, Property::Forces];
+        let fp = crate::calculators::execution::calculation_fingerprint(
+            &atoms,
+            calc.name(),
+            calc.parameters(),
+            &props,
+        );
+        let meta = crate::calculators::execution::CacheMetadata::new(
+            calc.name(),
+            fp,
+            atoms.size(),
+            true,
+            &props,
+        );
+        meta.save(&dir).unwrap();
+
+        // Compute via cache hit WITHOUT calling write_input first: forces must be
+        // permuted back into atoms order: atom 0 -> 1.0, atom 1 -> 2.0, atom 2 -> 3.0.
+        calc.compute(&atoms, &props).unwrap();
+        let f = &calc.results().forces;
+        approx::assert_abs_diff_eq!(f[0], 1.0, epsilon = 1e-12);
+        approx::assert_abs_diff_eq!(f[3], 2.0, epsilon = 1e-12);
+        approx::assert_abs_diff_eq!(f[6], 3.0, epsilon = 1e-12);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

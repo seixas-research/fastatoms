@@ -45,7 +45,7 @@ def test_published_parameters():
 
     # SPC/E's polarisation self-energy is the term SPC is missing: 5.22 kcal/mol.
     assert spc.self_energy == 0.0
-    assert spce.self_energy == pytest.approx(5.22 * fa.units.kcal_per_mol)
+    assert spce.self_energy == pytest.approx(5.22 * fa.units.kJ_per_mol)
 
     # The H-H distance that makes the angle rigid.
     assert spce.hydrogen_distance == pytest.approx(2 * np.sin(np.radians(109.47) / 2))

@@ -1,7 +1,11 @@
 pub mod cif;
 pub mod extxyz;
 pub mod formats;
+pub mod lammps;
+pub mod pdb;
+pub mod schema;
 pub mod vasp;
+pub mod xsf;
 
 pub mod parameters {
     use crate::core::units;

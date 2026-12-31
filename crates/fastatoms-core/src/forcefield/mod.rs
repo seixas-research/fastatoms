@@ -458,7 +458,8 @@ pub mod water {
             sigma_oxygen: 3.166,
             bond_length: 1.0,
             angle: 109.47,
-            self_energy: 5.22 * units::kcal_per_mol,
+            // Berendsen, Grigera & Straatsma (1987): 5.22 kJ/mol (~1.25 kcal/mol)
+            self_energy: 5.22 * units::kJ_per_mol,
             reference: "Berendsen, Grigera and Straatsma, J. Phys. Chem. 91 (1987) 6269",
         },
         WaterModel {
@@ -937,19 +938,22 @@ pub mod ewald {
             Ok(())
         }
 
+        /// Kolafa–Perram (1992) RMS force error estimate in `eV/Å`
+        /// (both real and reciprocal terms have consistent dimensions `eV/Å`).
         pub fn estimated_error(&self, topology: &Topology, volume: f64) -> f64 {
             let charges = topology.charges();
             let charge_squared: f64 = charges.iter().map(|&q| q * q).sum();
             let n = charges.len() as f64;
-            if n <= 0.0 || !(volume > 0.0) || !self.prepared {
+            if n <= 0.0 || !(volume > 0.0) || !self.prepared || !(charge_squared > 0.0) {
                 return 0.0;
             }
+            let q_rms = (charge_squared / n).sqrt();
             let a = self.alpha;
             let rc = self.real_cutoff;
             let kc = self.kcutoff;
-            let real = charge_squared * (rc / (2.0 * volume * n)).sqrt() * (-a * a * rc * rc).exp()
-                / (a * rc * rc);
-            let reciprocal = charge_squared * a / (kc.powf(1.5) * SQRT_PI.sqrt())
+            let real = 2.0 * q_rms * (-a * a * rc * rc).exp() / (rc * volume).sqrt();
+            let reciprocal = 2.0 * a * (2.0 / (std::f64::consts::PI * kc * volume)).sqrt()
+                * q_rms
                 * (-kc * kc / (4.0 * a * a)).exp();
             units::coulomb * (real + reciprocal)
         }
@@ -986,7 +990,7 @@ pub mod ewald {
                 for p in 0..pairs.size() {
                     let i = pairs.i[p] as usize;
                     let j = pairs.j[p] as usize;
-                    if i > j {
+                    if pairs.full && i > j {
                         continue;
                     }
                     let s0 = pairs.shifts[3 * p];
@@ -1022,7 +1026,7 @@ pub mod ewald {
                     let alpha_r = self.alpha * r;
                     let erfc_term = erfc(alpha_r);
                     let prefactor = units::coulomb * qq;
-                    let weight = if i == j { 0.5 } else { 1.0 };
+                    let weight = if pairs.full && i == j { 0.5 } else { 1.0 };
                     energy += weight * prefactor * erfc_term / r;
 
                     if need_forces || need_stress {
@@ -1289,6 +1293,20 @@ pub mod ewald {
                 }
             }
 
+            // Neutralizing uniform background plasma term for non-zero net charge:
+            // E_bg = -(π k_e / (2 α² V)) Q_tot²,  σ_bg,αα = (1/V) ∂E_bg/∂ε_αα = -E_bg / V.
+            let net_q: f64 = charges.iter().copied().sum();
+            if net_q.abs() > 1e-12 {
+                let e_bg = -0.5 * std::f64::consts::PI * units::coulomb * net_q * net_q
+                    / (self.alpha * self.alpha * volume);
+                result.energy.self_term += e_bg;
+                if need_stress {
+                    for a in 0..3 {
+                        virial[3 * a + a] -= e_bg;
+                    }
+                }
+            }
+
             if need_stress {
                 let inv_vol = 1.0 / volume;
                 result.stress = [
@@ -1367,6 +1385,9 @@ pub mod forcefield {
         prepared: bool,
         periodic: bool,
         prepared_size: usize,
+        tail_u_coeff: f64,
+        tail_p_coeff: f64,
+        tail_cached_cutoff: f64,
     }
 
     impl Default for ForcefieldCalculator {
@@ -1387,6 +1408,9 @@ pub mod forcefield {
                 prepared: false,
                 periodic: true,
                 prepared_size: 0,
+                tail_u_coeff: 0.0,
+                tail_p_coeff: 0.0,
+                tail_cached_cutoff: -1.0,
             })
         }
 
@@ -1410,6 +1434,7 @@ pub mod forcefield {
             self.topology = topology;
             self.model = None;
             self.prepared = true;
+            self.tail_cached_cutoff = -1.0;
             self.state.reset();
         }
 
@@ -1492,7 +1517,7 @@ pub mod forcefield {
             for p in 0..pairs.size() {
                 let i = pairs.i[p] as usize;
                 let j = pairs.j[p] as usize;
-                if i >= j || self.topology.excluded(i, j) {
+                if (pairs.full && i >= j) || i == j || self.topology.excluded(i, j) {
                     continue;
                 }
                 let qq = charges[i] * charges[j];
@@ -1522,10 +1547,32 @@ pub mod forcefield {
             energy
         }
 
+        fn resolve_shift_and_tail(&self) -> Result<(bool, bool)> {
+            let shift_param = self.parameter("shift");
+            let tail_param = self.parameter("tail");
+            match (shift_param.is_null(), tail_param.is_null()) {
+                // Default: continuous shifted LJ (no cutoff jump for O(dt^2) NVE conservation).
+                (true, true) => Ok((true, false)),
+                (false, true) => {
+                    let s = shift_param.value_or_bool(true)?;
+                    Ok((s, !s))
+                }
+                (true, false) => {
+                    let t = tail_param.value_or_bool(false)?;
+                    Ok((!t, t))
+                }
+                (false, false) => Ok((
+                    shift_param.value_or_bool(true)?,
+                    tail_param.value_or_bool(false)?,
+                )),
+            }
+        }
+
         fn lennard_jones(
             &mut self,
             atoms: &Atoms,
             pairs: &NeighborList,
+            shift: bool,
             need_forces: bool,
             need_stress: bool,
             forces: &mut [f64],
@@ -1536,13 +1583,12 @@ pub mod forcefield {
             let positions = atoms.positions();
             let cell = atoms.cell().matrix();
             let cutoff_squared = self.cutoff * self.cutoff;
-            let shift = self.parameter("shift").value_or_bool(true)?;
 
             let mut energy = 0.0;
             for p in 0..pairs.size() {
                 let i = pairs.i[p] as usize;
                 let j = pairs.j[p] as usize;
-                if i > j {
+                if pairs.full && i > j {
                     continue;
                 }
                 let epsilon_i = epsilons[i];
@@ -1580,7 +1626,7 @@ pub mod forcefield {
                 let ratio2 = sigma_ij * sigma_ij / r2;
                 let ratio6 = ratio2 * ratio2 * ratio2;
                 let ratio12 = ratio6 * ratio6;
-                let weight = if i == j { 0.5 } else { 1.0 };
+                let weight = if pairs.full && i == j { 0.5 } else { 1.0 };
 
                 let offset = if shift {
                     let cut2 = sigma_ij * sigma_ij / cutoff_squared;
@@ -1691,7 +1737,7 @@ pub mod forcefield {
                 atoms,
                 &NeighborListOptions {
                     cutoff: self.cutoff,
-                    full: true,
+                    full: false,
                     self_interaction: false,
                     store_vectors: false,
                     store_distances: false,
@@ -1699,8 +1745,17 @@ pub mod forcefield {
                 },
             )?;
 
+            let (shift, tail_enabled) = self.resolve_shift_and_tail()?;
             self.breakdown = EnergyBreakdown::default();
-            self.lennard_jones(atoms, &pairs, need_forces, need_stress, &mut forces, &mut virial)?;
+            self.lennard_jones(
+                atoms,
+                &pairs,
+                shift,
+                need_forces,
+                need_stress,
+                &mut forces,
+                &mut virial,
+            )?;
 
             let mut coulomb_stress = [0.0f64; 6];
             if periodic {
@@ -1722,31 +1777,48 @@ pub mod forcefield {
             } else {
                 0.0
             };
-            if self.parameter("tail").value_or_bool(true)? && volume > 0.0 {
-                let epsilons = self.topology.epsilons();
-                let sigmas = self.topology.sigmas();
-                let mut sum = 0.0;
-                let rc3 = self.cutoff * self.cutoff * self.cutoff;
-                let rc9 = rc3 * rc3 * rc3;
-                for i in 0..n {
-                    if !(epsilons[i] > 0.0) {
-                        continue;
-                    }
-                    for j in 0..n {
-                        if !(epsilons[j] > 0.0) {
+            if tail_enabled && volume > 0.0 {
+                if (self.tail_cached_cutoff - self.cutoff).abs() > 1e-15 {
+                    let epsilons = self.topology.epsilons();
+                    let sigmas = self.topology.sigmas();
+                    let mut sum_u = 0.0;
+                    let mut sum_p = 0.0;
+                    let rc3 = self.cutoff * self.cutoff * self.cutoff;
+                    let rc9 = rc3 * rc3 * rc3;
+                    for i in 0..n {
+                        if !(epsilons[i] > 0.0) {
                             continue;
                         }
-                        let sigma_ij = 0.5 * (sigmas[i] + sigmas[j]);
-                        let epsilon_ij = (epsilons[i] * epsilons[j]).sqrt();
-                        let s3 = sigma_ij * sigma_ij * sigma_ij;
-                        let s9 = s3 * s3 * s3;
-                        sum += epsilon_ij * (s9 / (9.0 * rc9) - s3 / (3.0 * rc3)) * s3;
+                        for j in 0..n {
+                            if !(epsilons[j] > 0.0) {
+                                continue;
+                            }
+                            let sigma_ij = 0.5 * (sigmas[i] + sigmas[j]);
+                            let epsilon_ij = (epsilons[i] * epsilons[j]).sqrt();
+                            let s3 = sigma_ij * sigma_ij * sigma_ij;
+                            let s9 = s3 * s3 * s3;
+                            sum_u += epsilon_ij * s3 * (s9 / (9.0 * rc9) - s3 / (3.0 * rc3));
+                            // Allen & Tildesley virial tail pressure coefficient:
+                            // P_tail = (16π / 3V²) Σ ε σ³ [(2/3)(σ/rc)⁹ - (σ/rc)³]
+                            sum_p += epsilon_ij * s3 * (2.0 * s9 / (3.0 * rc9) - s3 / rc3);
+                        }
                     }
+                    self.tail_u_coeff = 8.0 * PI * sum_u;
+                    self.tail_p_coeff = (16.0 * PI / 3.0) * sum_p;
+                    self.tail_cached_cutoff = self.cutoff;
                 }
-                self.breakdown.lennard_jones_tail = 8.0 * PI / volume * sum;
+                self.breakdown.lennard_jones_tail = self.tail_u_coeff / volume;
                 if need_stress {
+                    // For unshifted LJ + tail, use exact Allen & Tildesley virial tail
+                    // pressure; if user explicitly forced shift=true + tail=true, use
+                    // thermodynamic derivative -U_tail.
+                    let virial_tail = if shift {
+                        -self.breakdown.lennard_jones_tail
+                    } else {
+                        -self.tail_p_coeff / volume
+                    };
                     for a in 0..3 {
-                        virial[3 * a + a] -= self.breakdown.lennard_jones_tail;
+                        virial[3 * a + a] += virial_tail;
                     }
                 }
             }
@@ -1834,6 +1906,9 @@ pub mod forcefield {
     }
 }
 
+pub mod carbon;
+
+pub use carbon::*;
 pub use ewald::*;
 pub use forcefield::*;
 pub use topology::*;

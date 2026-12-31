@@ -465,6 +465,19 @@ pub fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
     sub.add_function(wrap_pyfunction!(space_group_number, &sub)?)?;
     sub.add_function(wrap_pyfunction!(space_group_symbol, &sub)?)?;
 
+    // Re-export core symmetry search functions inside `fastatoms.symmetry`.
+    for name in [
+        "find_symmetry",
+        "lattice_point_group",
+        "site_symmetry",
+        "SymmetryDataset",
+        "SymmetryOperation",
+    ] {
+        if let Ok(obj) = parent.getattr(name) {
+            sub.add(name, obj)?;
+        }
+    }
+
     parent.add_submodule(&sub)?;
     let sys = py.import("sys")?;
     let modules = sys.getattr("modules")?;

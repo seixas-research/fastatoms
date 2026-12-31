@@ -91,6 +91,7 @@ pub struct Atoms {
     cell: Cell,
     calculator: Option<Arc<Mutex<dyn Calculator>>>,
     constraints: ConstraintList,
+    generation: u64,
 }
 
 impl std::fmt::Debug for Atoms {
@@ -118,11 +119,24 @@ impl Default for Atoms {
             cell: Cell::default(),
             calculator: None,
             constraints: Vec::new(),
+            generation: 0,
         }
     }
 }
 
 impl Atoms {
+    /// Monotonic counter incremented on mutations that may reallocate core
+    /// buffers (`positions`, `numbers`), enabling safe view validation in
+    /// external bindings (e.g., PyO3 / NumPy).
+    #[inline(always)]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[inline(always)]
+    fn bump_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
     pub fn new(numbers: Vec<i32>, positions: Vec<f64>, cell: Cell) -> Result<Self> {
         require_length("Atoms: positions", positions.len(), 3 * numbers.len())?;
         for &z in &numbers {
@@ -162,6 +176,7 @@ impl Atoms {
     pub fn reserve(&mut self, n: usize) {
         self.numbers.reserve(n);
         self.positions.reserve(3 * n);
+        self.bump_generation();
     }
 
     pub fn clear(&mut self) {
@@ -172,6 +187,7 @@ impl Atoms {
         self.charges.clear();
         self.tags.clear();
         self.extra.clear();
+        self.bump_generation();
     }
 
     fn check_index(&self, i: usize) -> Result<()> {
@@ -217,6 +233,7 @@ impl Atoms {
     }
 
     pub fn positions_vec_mut(&mut self) -> &mut Vec<f64> {
+        self.bump_generation();
         &mut self.positions
     }
 
@@ -912,6 +929,7 @@ impl Atoms {
         self.positions.push(position.y);
         self.positions.push(position.z);
         self.resize_optional(self.numbers.len());
+        self.bump_generation();
         Ok(())
     }
 
@@ -964,6 +982,7 @@ impl Atoms {
                 },
             );
         }
+        self.bump_generation();
     }
 
     pub fn subset(&self, indices: &[usize]) -> Result<Atoms> {
@@ -1005,7 +1024,13 @@ impl Atoms {
             }
             keep.push(i);
         }
+        let next_gen = self.generation.wrapping_add(1);
+        let saved_info = self.info.clone();
+        let saved_calc = self.calculator.clone();
         *self = self.subset(&keep)?;
+        self.info = saved_info;
+        self.calculator = saved_calc;
+        self.generation = next_gen;
         Ok(())
     }
 
@@ -1069,6 +1094,7 @@ impl Atoms {
             m.row(1) * (ny as f64),
             m.row(2) * (nz as f64),
         ));
+        out.info = self.info.clone();
         Ok(out)
     }
 
@@ -1189,17 +1215,20 @@ impl Atoms {
     /// Copy fields from `other` into `self` while preserving `numbers` and `positions`
     /// buffer allocations when the atom count is unchanged.
     pub fn sync_from(&mut self, other: Atoms) {
+        let mut reallocated = false;
         if self.numbers.len() == other.numbers.len() {
             self.numbers.clear();
             self.numbers.extend_from_slice(&other.numbers);
         } else {
             self.numbers = other.numbers;
+            reallocated = true;
         }
         if self.positions.len() == other.positions.len() {
             self.positions.clear();
             self.positions.extend_from_slice(&other.positions);
         } else {
             self.positions = other.positions;
+            reallocated = true;
         }
         self.masses = other.masses;
         self.momenta = other.momenta;
@@ -1210,6 +1239,13 @@ impl Atoms {
         self.cell = other.cell;
         self.calculator = other.calculator;
         self.constraints = other.constraints;
+        if reallocated {
+            self.bump_generation();
+        }
+    }
+
+    pub fn builder() -> AtomsBuilder {
+        AtomsBuilder::default()
     }
 
     pub fn to_string(&self) -> String {
@@ -1226,5 +1262,143 @@ impl Atoms {
             if p[2] { "True" } else { "False" }
         ));
         out
+    }
+}
+
+/// Fluent builder for [`Atoms`].
+#[derive(Default)]
+pub struct AtomsBuilder {
+    numbers: Option<Vec<i32>>,
+    symbols: Option<Vec<String>>,
+    positions: Vec<f64>,
+    cell: Cell,
+    pbc: Option<[bool; 3]>,
+    masses: Option<Vec<f64>>,
+    charges: Option<Vec<f64>>,
+    tags: Option<Vec<i32>>,
+    constraints: ConstraintList,
+}
+
+impl AtomsBuilder {
+    pub fn numbers(mut self, numbers: Vec<i32>) -> Self {
+        self.numbers = Some(numbers);
+        self.symbols = None;
+        self
+    }
+
+    pub fn symbols(mut self, symbols: &[&str]) -> Self {
+        self.symbols = Some(symbols.iter().map(|s| (*s).to_string()).collect());
+        self.numbers = None;
+        self
+    }
+
+    pub fn positions(mut self, positions: Vec<f64>) -> Self {
+        self.positions = positions;
+        self
+    }
+
+    pub fn cell(mut self, cell: Cell) -> Self {
+        self.cell = cell;
+        self
+    }
+
+    pub fn pbc(mut self, pbc: [bool; 3]) -> Self {
+        self.pbc = Some(pbc);
+        self
+    }
+
+    pub fn masses(mut self, masses: Vec<f64>) -> Self {
+        self.masses = Some(masses);
+        self
+    }
+
+    pub fn charges(mut self, charges: Vec<f64>) -> Self {
+        self.charges = Some(charges);
+        self
+    }
+
+    pub fn tags(mut self, tags: Vec<i32>) -> Self {
+        self.tags = Some(tags);
+        self
+    }
+
+    pub fn constraint(mut self, constraint: Arc<dyn Constraint>) -> Self {
+        self.constraints.push(constraint);
+        self
+    }
+
+    pub fn build(mut self) -> Result<Atoms> {
+        if let Some(pbc) = self.pbc {
+            self.cell.set_pbc(pbc);
+        }
+        let mut atoms = if let Some(symbols) = self.symbols {
+            Atoms::from_symbols(&symbols, self.positions, self.cell)?
+        } else if let Some(numbers) = self.numbers {
+            Atoms::new(numbers, self.positions, self.cell)?
+        } else {
+            return Err(FastAtomsError::invalid_argument(
+                "AtomsBuilder: specify either symbols or numbers",
+            ));
+        };
+        if let Some(masses) = self.masses {
+            atoms.set_masses(&masses)?;
+        }
+        if let Some(charges) = self.charges {
+            atoms.set_charges(&charges)?;
+        }
+        if let Some(tags) = self.tags {
+            atoms.set_tags(&tags)?;
+        }
+        if !self.constraints.is_empty() {
+            atoms.set_constraints(self.constraints)?;
+        }
+        Ok(atoms)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::constraints::FixAtoms;
+
+    #[test]
+    fn atoms_builder_constructs_configured_structure() {
+        let atoms = Atoms::builder()
+            .symbols(&["O", "H", "H"])
+            .positions(vec![0.0, 0.0, 0.0, 0.96, 0.0, 0.0, -0.24, 0.93, 0.0])
+            .cell(Cell::cubic(10.0))
+            .pbc([true, true, true])
+            .charges(vec![-0.8, 0.4, 0.4])
+            .tags(vec![1, 2, 2])
+            .constraint(Arc::new(FixAtoms::new(vec![0])))
+            .build()
+            .unwrap();
+
+        assert_eq!(atoms.size(), 3);
+        assert_eq!(atoms.formula(), "H2O");
+        assert!(atoms.has_charges());
+        assert!(atoms.has_tags());
+        assert!(atoms.has_constraints());
+    }
+
+    #[test]
+    fn atoms_generation_bumps_on_structural_mutations() {
+        let mut atoms = Atoms::default();
+        let g0 = atoms.generation();
+        atoms.reserve(4);
+        assert!(atoms.generation() > g0);
+        let g1 = atoms.generation();
+        atoms.append(14, Vec3::default()).unwrap();
+        assert!(atoms.generation() > g1);
+        let g2 = atoms.generation();
+        let other = Atoms::from_symbols(&["Si".into()], vec![1.0, 1.0, 1.0], Cell::default()).unwrap();
+        atoms.extend(&other);
+        assert!(atoms.generation() > g2);
+        let g3 = atoms.generation();
+        atoms.remove(vec![0]).unwrap();
+        assert!(atoms.generation() > g3);
+        let g4 = atoms.generation();
+        atoms.clear();
+        assert!(atoms.generation() > g4);
     }
 }

@@ -399,3 +399,48 @@ def test_make_phonons_from_a_dict():
     assert ph.supercell.cell_count == 8
     assert ph.displacement_distance == 0.015
     assert fa.make_phonons(atoms, supercell=[1, 1, 1]).supercell.cell_count == 1
+
+
+def test_mesh_dos_pdos_thermal_auto_bands_velocity_and_fc2_io(tmp_path):
+    ph = fa.Phonons(fcc(), supercell=[2, 2, 2])
+    ph.run()
+
+    mesh = ph.compute_mesh(4, 4, 4, with_eigenvectors=True)
+    assert mesh.frequencies.shape == (64, 3)
+    assert mesh.weights.shape == (64,)
+
+    dos = mesh.dos(freq_min=-0.5, freq_max=3.5, npts=401, sigma=0.1, smearing="gaussian")
+    integral = np.trapezoid(dos["total_dos"], dos["frequencies"])
+    assert integral == pytest.approx(3.0, abs=0.05)
+    assert "pdos" in dos
+    assert dos["pdos"].shape == (1, 401)
+    assert np.allclose(dos["pdos"].sum(axis=0), dos["total_dos"], atol=1e-12)
+
+    thermal = mesh.thermal_properties([0.0, 100.0, 300.0, 50_000.0], cutoff_thz=0.0)
+    assert thermal["free_energy_kj_mol"][0] == pytest.approx(
+        thermal["zero_point_energy_kj_mol"], abs=1e-12
+    )
+    assert thermal["entropy_j_mol_k"][0] == 0.0
+    assert thermal["heat_capacity_j_mol_k"][0] == 0.0
+    active_fraction = np.count_nonzero(mesh.frequencies > 0.0) / mesh.frequencies.size
+    assert thermal["heat_capacity_j_mol_k"][-1] == pytest.approx(
+        active_fraction * 3.0 * 8.314462618, abs=1e-2
+    )
+
+    auto = ph.auto_band_structure(path="GXW", points=20)
+    assert auto["qpoints"].shape[1] == 3
+    assert auto["frequencies"].shape == (auto["qpoints"].shape[0], 3)
+    assert auto["frequencies"][0] == pytest.approx(0.0, abs=1e-5)
+    assert len(auto["special_labels"]) >= 2
+
+    vg = ph.group_velocities([0.25, 0.0, 0.0])
+    assert vg.shape == (3, 3)
+    assert np.all(np.isfinite(vg))
+    assert np.linalg.norm(vg) > 0.0
+
+    fc2_txt = tmp_path / "FORCE_CONSTANTS"
+    fc2_bin = tmp_path / "fc2.fa_fc2"
+    ph.write_fc2(str(fc2_txt))
+    ph.write_fc2_binary(str(fc2_bin))
+    assert fc2_txt.is_file() and fc2_txt.stat().st_size > 0
+    assert fc2_bin.is_file() and fc2_bin.stat().st_size > 24

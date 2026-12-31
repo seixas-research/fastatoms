@@ -37,6 +37,9 @@ static RESERVED_KEYS: Lazy<HashSet<&'static str>> = Lazy::new(|| {
         "electrons",
         "ions",
         "cell",
+        "execution",
+        "use_cache",
+        "job_name",
     ]
     .into_iter()
     .collect()
@@ -428,14 +431,32 @@ impl QuantumEspressoCalculator {
         } else {
             atoms.positions().to_vec()
         };
+        let has_constraints = atoms.has_constraints();
+        let free_flags = if has_constraints {
+            crate::calculators::vasp::free_axis_flags(atoms)
+        } else {
+            Vec::new()
+        };
         for i in 0..atoms.size() {
             out.push_str(&format!(
-                " {:<4} {}{}{}\n",
+                " {:<4} {}{}{}",
                 atoms.symbol(i)?,
                 format_coordinate(coords[3 * i]),
                 format_coordinate(coords[3 * i + 1]),
                 format_coordinate(coords[3 * i + 2])
             ));
+            if has_constraints {
+                let f = free_flags[i];
+                if !f[0] || !f[1] || !f[2] {
+                    out.push_str(&format!(
+                        "  {} {} {}",
+                        if f[0] { 1 } else { 0 },
+                        if f[1] { 1 } else { 0 },
+                        if f[2] { 1 } else { 0 }
+                    ));
+                }
+            }
+            out.push('\n');
         }
 
         let kpts = self.parameter("kpts");
@@ -594,6 +615,201 @@ impl QuantumEspressoCalculator {
         results.extra = extra;
         Ok(results)
     }
+
+    /// Streaming `quick-xml` parser for Quantum ESPRESSO `data-file-schema.xml` (Hartree/Bohr -> eV/Å).
+    pub fn parse_xml_schema(xml: &str) -> Result<Results> {
+        use quick_xml::events::Event;
+        use quick_xml::{Reader, XmlVersion};
+
+        let mut reader = Reader::from_str(xml);
+        reader.config_mut().trim_text(true);
+
+        let mut results = Results::default();
+        let mut extra = Value::empty_map();
+        let mut in_output = false;
+        let mut current_tag = String::new();
+        let mut buf = Vec::new();
+
+        loop {
+            match reader.read_event_into(&mut buf) {
+                Ok(Event::Start(e)) => {
+                    let name = e.name().as_ref().to_string();
+                    if name == "output" {
+                        in_output = true;
+                    } else if in_output {
+                        current_tag = name;
+                    }
+                }
+                Ok(Event::Text(t)) if in_output && !current_tag.is_empty() => {
+                    let txt = t.xml_content(XmlVersion::Implicit1_0);
+                    {
+                        match current_tag.as_str() {
+                            "etot" => {
+                                if let Ok(v) = txt.trim().parse::<f64>() {
+                                    let e = v * units::Hartree;
+                                    results.energy = Some(e);
+                                    results.free_energy = Some(e);
+                                }
+                            }
+                            "fermi_energy" => {
+                                if let Ok(v) = txt.trim().parse::<f64>() {
+                                    extra.insert(
+                                        "fermi_energy".to_string(),
+                                        Value::Float(v * units::Hartree),
+                                    )?;
+                                }
+                            }
+                            "total_magnetization" => {
+                                if let Ok(v) = txt.trim().parse::<f64>() {
+                                    results.magmom = Some(v);
+                                }
+                            }
+                            "forces" => {
+                                let vals = scan_numbers(&txt);
+                                if vals.len() >= 3 && vals.len() % 3 == 0 {
+                                    let scale = units::Hartree / units::Bohr;
+                                    results.forces = vals.into_iter().map(|v| v * scale).collect();
+                                }
+                            }
+                            "stress" => {
+                                let vals = scan_numbers(&txt);
+                                if vals.len() == 9 {
+                                    let scale =
+                                        -units::Hartree / (units::Bohr * units::Bohr * units::Bohr);
+                                    let mut tensor = Mat3::default();
+                                    for r in 0..3 {
+                                        for c in 0..3 {
+                                            tensor[(r, c)] = vals[3 * r + c] * scale;
+                                        }
+                                    }
+                                    results.stress = Some(matrix_to_voigt(&tensor));
+                                }
+                            }
+                            "convergence_achieved" => {
+                                extra.insert(
+                                    "converged".to_string(),
+                                    Value::Bool(lowercase(txt.trim()) == "true"),
+                                )?;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(Event::End(e)) => {
+                    if e.name().as_ref() == "output" {
+                        in_output = false;
+                    }
+                    current_tag.clear();
+                }
+                Ok(Event::Eof) => break,
+                Err(e) => {
+                    return Err(FastAtomsError::calculator(format!(
+                        "QE data-file-schema.xml parse error: {}",
+                        e
+                    )));
+                }
+                _ => {}
+            }
+            buf.clear();
+        }
+        results.extra = extra;
+        Ok(results)
+    }
+
+    /// Parse a crystal structure (`CELL_PARAMETERS` + `ATOMIC_POSITIONS`) from
+    /// a Quantum ESPRESSO `pw.in` / `.pwi` input file.
+    pub fn parse_structure_input(text: &str) -> Result<Atoms> {
+        let lines = split_lines(text);
+        let mut cell = crate::core::cell::Cell::default();
+        let mut numbers = Vec::new();
+        let mut coords = Vec::new();
+        let mut pos_units = "angstrom".to_string();
+
+        let mut i = 0;
+        while i < lines.len() {
+            let trimmed = trim(&lines[i]);
+            let lower = lowercase(trimmed);
+            if lower.starts_with("cell_parameters") {
+                let unit = if lower.contains("bohr") {
+                    units::Bohr
+                } else {
+                    1.0
+                };
+                if i + 3 >= lines.len() {
+                    return Err(FastAtomsError::input("qe: truncated CELL_PARAMETERS block"));
+                }
+                let mut m = Mat3::default();
+                for row in 0..3 {
+                    let vals = scan_numbers(&lines[i + 1 + row]);
+                    if vals.len() < 3 {
+                        return Err(FastAtomsError::input("qe: invalid CELL_PARAMETERS row"));
+                    }
+                    m[(row, 0)] = vals[0] * unit;
+                    m[(row, 1)] = vals[1] * unit;
+                    m[(row, 2)] = vals[2] * unit;
+                }
+                cell.set_matrix(m);
+                cell.set_pbc([true, true, true]);
+                i += 4;
+                continue;
+            } else if lower.starts_with("atomic_positions") {
+                pos_units = if lower.contains("crystal") {
+                    "crystal".to_string()
+                } else if lower.contains("bohr") {
+                    "bohr".to_string()
+                } else {
+                    "angstrom".to_string()
+                };
+                i += 1;
+                while i < lines.len() {
+                    let row = trim(&lines[i]);
+                    if row.is_empty()
+                        || row.starts_with('&')
+                        || row.starts_with('!')
+                        || row.starts_with('#')
+                        || lowercase(row).starts_with("k_points")
+                        || lowercase(row).starts_with("cell_parameters")
+                        || lowercase(row).starts_with("atomic_species")
+                    {
+                        break;
+                    }
+                    let toks: Vec<&str> = row.split_whitespace().collect();
+                    if toks.len() < 4 {
+                        break;
+                    }
+                    let z = number_from_symbol(toks[0])?;
+                    let x: f64 = toks[1].parse().map_err(|_| {
+                        FastAtomsError::input(format!("qe: invalid x coordinate '{}'", toks[1]))
+                    })?;
+                    let y: f64 = toks[2].parse().map_err(|_| {
+                        FastAtomsError::input(format!("qe: invalid y coordinate '{}'", toks[2]))
+                    })?;
+                    let zc: f64 = toks[3].parse().map_err(|_| {
+                        FastAtomsError::input(format!("qe: invalid z coordinate '{}'", toks[3]))
+                    })?;
+                    numbers.push(z);
+                    coords.extend_from_slice(&[x, y, zc]);
+                    i += 1;
+                }
+                continue;
+            }
+            i += 1;
+        }
+
+        if numbers.is_empty() {
+            return Err(FastAtomsError::input("qe: no ATOMIC_POSITIONS found"));
+        }
+        if pos_units == "bohr" {
+            for v in &mut coords {
+                *v *= units::Bohr;
+            }
+        }
+        let mut atoms = Atoms::new(numbers, coords.clone(), cell)?;
+        if pos_units == "crystal" {
+            atoms.set_scaled_positions(&coords)?;
+        }
+        Ok(atoms)
+    }
 }
 
 impl Calculator for QuantumEspressoCalculator {
@@ -633,6 +849,17 @@ impl Calculator for QuantumEspressoCalculator {
 
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         Some(self)
+    }
+
+    fn clone_for_directory(
+        &self,
+        subdir: Option<&Path>,
+    ) -> Result<Option<Box<dyn Calculator>>> {
+        let mut params = self.parameters().clone();
+        if let Some(dir) = subdir {
+            params.insert("directory".to_string(), Value::String(dir.display().to_string()))?;
+        }
+        Ok(Some(Box::new(QuantumEspressoCalculator::new(params)?)))
     }
 }
 
@@ -684,30 +911,118 @@ impl FileIOBackend for QuantumEspressoCalculator {
     fn parse_output(&mut self, directory: &Path) -> Result<()> {
         let out_name = self.output_file_name();
         let output = directory.join(&out_name);
-        if !output.is_file() {
+        let prefix = self
+            .parameter("prefix")
+            .value_or_str("pwscf")
+            .unwrap_or_else(|_| "pwscf".to_string());
+        let xml_path = directory
+            .join(format!("{}.save", prefix))
+            .join("data-file-schema.xml");
+
+        let parsed = if xml_path.is_file() {
+            let xml_text = read_text_file(&xml_path)?;
+            let xml_res = Self::parse_xml_schema(&xml_text)?;
+            if xml_res.energy.is_some() {
+                xml_res
+            } else if output.is_file() {
+                Self::parse_output_text(&read_text_file(&output)?)?
+            } else {
+                xml_res
+            }
+        } else if output.is_file() {
+            let text = read_text_file(&output)?;
+            let res = Self::parse_output_text(&text)?;
+            if res.energy.is_none() {
+                let mut msg = format!("no total energy in '{}'", abs_path_string(&output));
+                let lines = split_lines(&text);
+                if find_last_line(&lines, "%%%%%%%%%%%%").is_some() {
+                    msg.push_str("\n--- pw.x reported ---\n");
+                    msg.push_str(&tail(&text, 15));
+                }
+                return Err(self.fail(&msg));
+            }
+            res
+        } else {
             return Err(FastAtomsError::calculator(format!(
-                "{}: no '{}' in '{}'; check that the run command redirects pw.x output there",
+                "{}: neither '{}' nor '{}' found in '{}'",
                 self.name(),
                 out_name,
+                xml_path.display(),
                 abs_path_string(directory)
             )));
-        }
+        };
 
-        let text = read_text_file(&output)?;
-        let parsed = Self::parse_output_text(&text)?;
         if parsed.energy.is_none() {
-            let mut msg = format!(
-                "no total energy in '{}'",
-                abs_path_string(&output)
-            );
-            let lines = split_lines(&text);
-            if find_last_line(&lines, "%%%%%%%%%%%%").is_some() {
-                msg.push_str("\n--- pw.x reported ---\n");
-                msg.push_str(&tail(&text, 15));
-            }
-            return Err(self.fail(&msg));
+            return Err(self.fail(&format!(
+                "no total energy in '{}' or '{}'",
+                abs_path_string(&output),
+                abs_path_string(&xml_path)
+            )));
         }
         self.state.results = parsed;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::cell::Cell;
+    use crate::core::constraints::FixAtoms;
+    use approx::assert_abs_diff_eq;
+    use std::sync::Arc;
+
+    #[test]
+    fn qe_writes_if_pos_and_parses_xml_schema() {
+        let mut atoms = Atoms::from_symbols(
+            &["Si".into(), "Si".into()],
+            vec![0.0, 0.0, 0.0, 1.3575, 1.3575, 1.3575],
+            Cell::cubic(5.43),
+        )
+        .unwrap();
+        atoms.set_constraints(vec![Arc::new(FixAtoms::new(vec![0]))]).unwrap();
+
+        let mut params = Value::empty_map();
+        let mut pseudos = Value::empty_map();
+        pseudos
+            .insert("Si".to_string(), Value::String("Si.UPF".to_string()))
+            .unwrap();
+        params.insert("pseudopotentials".to_string(), pseudos).unwrap();
+        let calc = QuantumEspressoCalculator::new(params).unwrap();
+        let input = calc.input_string(&atoms, &[Property::Energy, Property::Forces]).unwrap();
+        assert!(input.contains("0 0 0"));
+
+        let parsed_in = QuantumEspressoCalculator::parse_structure_input(&input).unwrap();
+        assert_eq!(parsed_in.size(), 2);
+        assert_eq!(parsed_in.formula(), "Si2");
+        assert_abs_diff_eq!(parsed_in.position(1).x, 1.3575, epsilon = 1e-6);
+
+        let xml = r#"
+<espresso>
+  <output>
+    <convergence_info>
+      <scf_conv><convergence_achieved>true</convergence_achieved></scf_conv>
+    </convergence_info>
+    <total_energy><etot>-10.0</etot></total_energy>
+    <band_structure>
+      <fermi_energy>0.25</fermi_energy>
+    </band_structure>
+    <magnetization><total_magnetization>1.5</total_magnetization></magnetization>
+    <forces>0.1 0.2 0.3 -0.1 -0.2 -0.3</forces>
+    <stress>0.01 0.0 0.0 0.0 0.02 0.0 0.0 0.0 0.03</stress>
+  </output>
+</espresso>
+"#;
+        let res = QuantumEspressoCalculator::parse_xml_schema(xml).unwrap();
+        assert_abs_diff_eq!(res.energy.unwrap(), -10.0 * units::Hartree, epsilon = 1e-10);
+        assert_abs_diff_eq!(
+            res.extra.find("fermi_energy").unwrap().as_double().unwrap(),
+            0.25 * units::Hartree,
+            epsilon = 1e-10
+        );
+        assert_abs_diff_eq!(res.magmom.unwrap(), 1.5, epsilon = 1e-12);
+        assert_eq!(res.forces.len(), 6);
+        assert!(res.stress.is_some());
+        assert!(res.extra.find("converged").unwrap().as_bool().unwrap());
     }
 }

@@ -169,8 +169,75 @@ fn neighbor_list(
     Ok(PyNeighborList { inner: nl })
 }
 
+#[pyclass(name = "NeighborListCache")]
+pub struct PyNeighborListCache {
+    inner: fastatoms_core::core::neighbor_list::NeighborListCache,
+}
+
+#[pymethods]
+impl PyNeighborListCache {
+    #[new]
+    #[pyo3(signature = (skin=0.5))]
+    fn new(skin: f64) -> Self {
+        Self {
+            inner: fastatoms_core::core::neighbor_list::NeighborListCache::new(skin),
+        }
+    }
+
+    #[getter]
+    fn skin(&self) -> f64 {
+        self.inner.skin()
+    }
+
+    #[setter]
+    fn set_skin(&mut self, skin: f64) {
+        self.inner.set_skin(skin);
+    }
+
+    #[getter]
+    fn rebuild_count(&self) -> usize {
+        self.inner.rebuild_count()
+    }
+
+    fn invalidate(&mut self) {
+        self.inner.invalidate();
+    }
+
+    #[pyo3(signature = (atoms, cutoff, *, full=true, self_interaction=false, store_vectors=true, store_distances=true))]
+    fn get_or_update(
+        &mut self,
+        atoms: &PyAtoms,
+        cutoff: f64,
+        full: bool,
+        self_interaction: bool,
+        store_vectors: bool,
+        store_distances: bool,
+    ) -> PyResult<(PyNeighborList, bool)> {
+        let snapshot = atoms.to_core_cloned()?;
+        let opts = NeighborListOptions {
+            cutoff,
+            full,
+            self_interaction,
+            store_vectors,
+            store_distances,
+            ..Default::default()
+        };
+        let (nl, rebuilt) = self.inner.get_or_update(&snapshot, &opts).map_err(to_py_err)?;
+        Ok((PyNeighborList { inner: nl.clone() }, rebuilt))
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "NeighborListCache(skin={}, rebuilds={})",
+            self.inner.skin(),
+            self.inner.rebuild_count()
+        )
+    }
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyNeighborList>()?;
+    m.add_class::<PyNeighborListCache>()?;
     m.add_function(wrap_pyfunction!(neighbor_list, m)?)?;
     Ok(())
 }

@@ -1113,6 +1113,155 @@ fn simulation_from_dict(simulation: &Bound<'_, PyAny>) -> PyResult<PySimulationP
     Ok(PySimulationParameters { inner: sim })
 }
 
+#[pyclass(name = "ExtxyzReader")]
+pub struct PyExtxyzReader {
+    inner: fastatoms_core::io::extxyz::ExtxyzReader,
+}
+
+#[pymethods]
+impl PyExtxyzReader {
+    #[new]
+    fn new(path: &str) -> PyResult<Self> {
+        let inner = fastatoms_core::io::extxyz::ExtxyzReader::open(path).map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    fn size(&mut self) -> PyResult<usize> {
+        self.inner.size().map_err(to_py_err)
+    }
+
+    fn __len__(&mut self) -> PyResult<usize> {
+        self.size()
+    }
+
+    fn rewind(&mut self) {
+        self.inner.rewind();
+    }
+
+    fn next_frame(&mut self) -> PyResult<Option<PyAtoms>> {
+        let opt = self.inner.next_frame().map_err(to_py_err)?;
+        Ok(opt.map(PyAtoms::from_core))
+    }
+
+    fn at(&mut self, index: isize) -> PyResult<PyAtoms> {
+        let atoms = self.inner.at(index).map_err(to_py_err)?;
+        Ok(PyAtoms::from_core(atoms))
+    }
+
+    fn __getitem__(&mut self, index: isize) -> PyResult<PyAtoms> {
+        self.at(index)
+    }
+
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__(&mut self) -> PyResult<Option<PyAtoms>> {
+        self.next_frame()
+    }
+}
+
+#[pyclass(name = "ExtxyzWriter")]
+pub struct PyExtxyzWriter {
+    inner: fastatoms_core::io::extxyz::ExtxyzWriter,
+}
+
+#[pymethods]
+impl PyExtxyzWriter {
+    #[new]
+    #[pyo3(signature = (path, *, precision=0, append=false))]
+    fn new(path: &str, precision: i32, append: bool) -> PyResult<Self> {
+        let opts = ExtxyzOptions {
+            precision,
+            append,
+            ..Default::default()
+        };
+        let inner =
+            fastatoms_core::io::extxyz::ExtxyzWriter::open(path, opts).map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    fn write(&mut self, atoms: &PyAtoms) -> PyResult<()> {
+        let snap = atoms.to_core_cloned()?;
+        self.inner
+            .write(&snap, &Value::empty_map())
+            .map_err(to_py_err)
+    }
+
+    fn flush(&mut self) -> PyResult<()> {
+        self.inner.flush().map_err(to_py_err)
+    }
+
+    #[getter]
+    fn frames_written(&self) -> usize {
+        self.inner.frames_written()
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __exit__(
+        &mut self,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc_val: Option<&Bound<'_, PyAny>>,
+        _exc_tb: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<bool> {
+        self.flush()?;
+        Ok(false)
+    }
+}
+
+#[pyclass(name = "SlurmConfig", from_py_object)]
+#[derive(Clone)]
+pub struct PySlurmConfig {
+    inner: fastatoms_core::calculators::execution::SlurmConfig,
+}
+
+#[pymethods]
+impl PySlurmConfig {
+    #[new]
+    #[pyo3(signature = (*, job_name="fastatoms-job", partition=None, account=None, nodes=1, ntasks_per_node=16, cpus_per_task=1, walltime="04:00:00", modules=None, extra_directives=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        job_name: &str,
+        partition: Option<String>,
+        account: Option<String>,
+        nodes: usize,
+        ntasks_per_node: usize,
+        cpus_per_task: usize,
+        walltime: &str,
+        modules: Option<Vec<String>>,
+        extra_directives: Option<Vec<String>>,
+    ) -> Self {
+        Self {
+            inner: fastatoms_core::calculators::execution::SlurmConfig {
+                job_name: job_name.to_string(),
+                partition,
+                account,
+                nodes,
+                ntasks_per_node,
+                cpus_per_task,
+                walltime: walltime.to_string(),
+                modules: modules.unwrap_or_default(),
+                extra_directives: extra_directives.unwrap_or_default(),
+            },
+        }
+    }
+
+    #[pyo3(signature = (command, label="fastatoms"))]
+    fn render_script(&self, command: &str, label: &str) -> String {
+        self.inner.render_script(command, label)
+    }
+}
+
+#[pyfunction]
+fn validate_workflow_yaml(text: &str) -> PyResult<String> {
+    let schema =
+        fastatoms_core::io::schema::WorkflowSchema::from_yaml_str(text).map_err(to_py_err)?;
+    schema.to_yaml_string().map_err(to_py_err)
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTask>()?;
     m.add_class::<PyCalculatorParameters>()?;
@@ -1123,6 +1272,9 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyOutputParameters>()?;
     m.add_class::<PySimulationParameters>()?;
     m.add_class::<PyInputDeck>()?;
+    m.add_class::<PyExtxyzReader>()?;
+    m.add_class::<PyExtxyzWriter>()?;
+    m.add_class::<PySlurmConfig>()?;
 
     m.add_function(wrap_pyfunction!(read, m)?)?;
     m.add_function(wrap_pyfunction!(read_frames, m)?)?;
@@ -1142,5 +1294,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(to_yaml, m)?)?;
     m.add_function(wrap_pyfunction!(atoms_from_dict, m)?)?;
     m.add_function(wrap_pyfunction!(simulation_from_dict, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_workflow_yaml, m)?)?;
     Ok(())
 }

@@ -1,8 +1,11 @@
 use std::f64::consts::PI;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use numpy::{PyArray1, PyArray2};
-use pyo3::exceptions::{PyIndexError, PyKeyError, PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{
+    PyBufferError, PyIndexError, PyKeyError, PyRuntimeError, PyTypeError, PyValueError,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyInt, PyIterator, PyList, PyString};
 
@@ -88,23 +91,60 @@ pub enum AtomsStorage {
     NebImage { neb: Arc<Mutex<NEB>>, index: usize },
 }
 
+/// RAII guard attached as the NumPy `base` object for zero-copy views into
+/// `Atoms` buffers. Keeps `owner` alive and pins the backing buffer against
+/// structural reallocation (`append`, `extend`, `del`) until the view is freed.
+#[pyclass]
+struct BufferPinGuard {
+    counter: Arc<AtomicUsize>,
+    _owner: Py<PyAny>,
+}
+
+impl BufferPinGuard {
+    fn new(counter: Arc<AtomicUsize>, owner: Py<PyAny>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self {
+            counter,
+            _owner: owner,
+        }
+    }
+}
+
+impl Drop for BufferPinGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 #[pyclass(name = "Atoms", from_py_object)]
 #[derive(Clone)]
 pub struct PyAtoms {
     pub storage: AtomsStorage,
+    active_views: Arc<AtomicUsize>,
 }
 
 impl PyAtoms {
     pub fn from_core(atoms: Atoms) -> Self {
         Self {
             storage: AtomsStorage::Owned(Arc::new(Mutex::new(atoms))),
+            active_views: Arc::new(AtomicUsize::new(0)),
         }
     }
 
     pub fn from_neb_image(neb: Arc<Mutex<NEB>>, index: usize) -> Self {
         Self {
             storage: AtomsStorage::NebImage { neb, index },
+            active_views: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    fn ensure_not_pinned(&self) -> PyResult<()> {
+        if self.active_views.load(Ordering::Acquire) > 0 {
+            return Err(PyBufferError::new_err(
+                "cannot resize Atoms while live zero-copy NumPy views exist; delete the view or use get_positions()",
+            ));
+        }
+        Ok(())
     }
 
     pub fn with_atoms<R>(&self, f: impl FnOnce(&Atoms) -> R) -> PyResult<R> {
@@ -208,14 +248,20 @@ impl PyAtomProxy {
 
     #[getter]
     fn position<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        let ptr = self.owner.borrow(py).with_atoms(|a| {
+        let owner_ref = self.owner.borrow(py);
+        let ptr = owner_ref.with_atoms(|a| {
             if self.index >= a.size() {
                 return Err(PyIndexError::new_err("atom index out of range"));
             }
             Ok(unsafe { a.positions().as_ptr().add(3 * self.index) })
         })??;
-        let owner_any = self.owner.bind(py).clone().into_any();
-        Ok(unsafe { make_view_1d(ptr, 3, owner_any, true) })
+        let guard = BufferPinGuard::new(
+            owner_ref.active_views.clone(),
+            self.owner.bind(py).clone().into_any().unbind(),
+        );
+        drop(owner_ref);
+        let guard_any = Bound::new(py, guard)?.into_any();
+        Ok(unsafe { make_view_1d(ptr, 3, guard_any, true) })
     }
 
     #[setter]
@@ -583,8 +629,20 @@ impl PyAtoms {
 
     #[getter(positions)]
     fn get_positions_prop<'py>(slf: Bound<'py, Self>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let (ptr, natoms) = slf.borrow().with_atoms(|a| (a.positions().as_ptr(), a.size()))?;
-        Ok(unsafe { make_view_2d(ptr, natoms, 3, slf.into_any(), true) })
+        let py = slf.py();
+        let (ptr, natoms, counter) = {
+            let borrowed = slf.borrow();
+            let (p, n) = borrowed.with_atoms(|a| (a.positions().as_ptr(), a.size()))?;
+            (p, n, borrowed.active_views.clone())
+        };
+        let guard = BufferPinGuard::new(counter, slf.into_any().unbind());
+        let guard_any = Bound::new(py, guard)?.into_any();
+        Ok(unsafe { make_view_2d(ptr, natoms, 3, guard_any, true) })
+    }
+
+    #[getter]
+    fn generation(&self) -> PyResult<u64> {
+        self.with_atoms(|a| a.generation())
     }
 
     #[setter(positions)]
@@ -607,8 +665,15 @@ impl PyAtoms {
 
     #[getter(numbers)]
     fn get_numbers_prop<'py>(slf: Bound<'py, Self>) -> PyResult<Bound<'py, PyArray1<i32>>> {
-        let (ptr, natoms) = slf.borrow().with_atoms(|a| (a.numbers().as_ptr(), a.size()))?;
-        Ok(unsafe { make_view_1d(ptr, natoms, slf.into_any(), true) })
+        let py = slf.py();
+        let (ptr, natoms, counter) = {
+            let borrowed = slf.borrow();
+            let (p, n) = borrowed.with_atoms(|a| (a.numbers().as_ptr(), a.size()))?;
+            (p, n, borrowed.active_views.clone())
+        };
+        let guard = BufferPinGuard::new(counter, slf.into_any().unbind());
+        let guard_any = Bound::new(py, guard)?.into_any();
+        Ok(unsafe { make_view_1d(ptr, natoms, guard_any, true) })
     }
 
     #[setter(numbers)]
@@ -981,6 +1046,7 @@ impl PyAtoms {
     // ---- Composition ----
 
     fn append(&self, symbol_or_number: &Bound<'_, PyAny>, position: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.ensure_not_pinned()?;
         let r = extract_vec3(position)?;
         if symbol_or_number.is_instance_of::<PyString>() {
             let sym: String = symbol_or_number.extract()?;
@@ -992,6 +1058,7 @@ impl PyAtoms {
     }
 
     fn extend(&self, other: &PyAtoms) -> PyResult<()> {
+        self.ensure_not_pinned()?;
         let other_snapshot = other.to_core_cloned()?;
         self.with_atoms_mut(|a| a.extend(&other_snapshot))
     }
@@ -1037,6 +1104,7 @@ impl PyAtoms {
     }
 
     fn __iadd__(&self, other: &PyAtoms) -> PyResult<()> {
+        self.ensure_not_pinned()?;
         let rhs = other.to_core_cloned()?;
         self.with_atoms_mut(|a| a.extend(&rhs))
     }
@@ -1066,6 +1134,7 @@ impl PyAtoms {
     }
 
     fn __delitem__(&self, key: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.ensure_not_pinned()?;
         let n = self.with_atoms(|a| a.size())?;
         let indices = resolve_indices(key, n)?;
         self.with_atoms_mut(|a| a.remove(indices).map_err(to_py_err))?

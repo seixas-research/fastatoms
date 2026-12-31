@@ -321,7 +321,34 @@ pub fn worker_script_path() -> PathBuf {
     if !configured.is_empty() {
         return PathBuf::from(configured);
     }
-    let mut candidates = vec![
+    let mut candidates = Vec::new();
+    // 1. Installed conda / virtualenv share directory (matches conda/build.sh).
+    for env_var in ["CONDA_PREFIX", "VIRTUAL_ENV"] {
+        let prefix = environment_value(env_var, "");
+        if !prefix.is_empty() {
+            candidates.push(
+                Path::new(&prefix)
+                    .join("share")
+                    .join("fastatoms")
+                    .join("mlip")
+                    .join("worker.py"),
+            );
+        }
+    }
+    // 2. Relative to the running executable (e.g. <prefix>/bin/fastatoms -> <prefix>/share/...).
+    if let Ok(exe) = env::current_exe() {
+        if let Some(prefix) = exe.parent().and_then(|p| p.parent()) {
+            candidates.push(
+                prefix
+                    .join("share")
+                    .join("fastatoms")
+                    .join("mlip")
+                    .join("worker.py"),
+            );
+        }
+    }
+    // 3. Development checkout paths.
+    candidates.push(
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
@@ -329,7 +356,7 @@ pub fn worker_script_path() -> PathBuf {
             .join("fastatoms")
             .join("mlip")
             .join("worker.py"),
-    ];
+    );
     if let Ok(cwd) = env::current_dir() {
         candidates.push(cwd.join("python").join("fastatoms").join("mlip").join("worker.py"));
     }

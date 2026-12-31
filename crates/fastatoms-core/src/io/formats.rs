@@ -4,6 +4,9 @@ use crate::io::cif::{read_cif_frames, write_cif, CifOptions};
 use crate::io::extxyz::{
     read_extxyz, read_extxyz_frames, write_extxyz, write_extxyz_frames, ExtxyzOptions,
 };
+use crate::io::lammps::{read_lammps_data, write_lammps_data};
+use crate::io::pdb::{read_pdb, write_pdb};
+use crate::io::xsf::{read_xsf, write_xsf};
 use crate::io::vasp::{
     read_outcar, read_poscar, read_xdatcar, write_poscar, PoscarOptions,
 };
@@ -18,6 +21,11 @@ pub enum Format {
     Xdatcar,
     Outcar,
     Cif,
+    LammpsData,
+    Pdb,
+    SiestaXv,
+    Xsf,
+    QeIn,
 }
 
 pub fn format_name(format: Format) -> &'static str {
@@ -27,6 +35,11 @@ pub fn format_name(format: Format) -> &'static str {
         Format::Xdatcar => "xdatcar",
         Format::Outcar => "outcar",
         Format::Cif => "cif",
+        Format::LammpsData => "lammps",
+        Format::Pdb => "pdb",
+        Format::SiestaXv => "xv",
+        Format::Xsf => "xsf",
+        Format::QeIn => "pwi",
         Format::Extxyz => "extxyz",
     }
 }
@@ -40,18 +53,14 @@ fn extension_of(path: &str) -> String {
 }
 
 pub fn unsupported_format_name(path: &str) -> &'static str {
-    const KNOWN: [(&str, &str); 18] = [
-        ("pdb", "PDB"),
+    const KNOWN: [(&str, &str); 14] = [
         ("traj", "ASE trajectory"),
         ("json", "JSON"),
         ("cube", "Gaussian cube"),
-        ("xsf", "XCrySDen"),
-        ("lmp", "LAMMPS data"),
         ("gro", "GROMACS"),
         ("mol", "MDL molfile"),
         ("sdf", "MDL SDF"),
         ("cml", "Chemical Markup"),
-        ("pwi", "Quantum ESPRESSO input"),
         ("pwo", "Quantum ESPRESSO output"),
         ("fdf", "SIESTA"),
         ("res", "SHELX"),
@@ -91,7 +100,25 @@ pub fn format_from_path(path: &str) -> Format {
     if ext == "cif" {
         return Format::Cif;
     }
+    if ext == "lmp" || ext == "data" {
+        return Format::LammpsData;
+    }
+    if ext == "pdb" {
+        return Format::Pdb;
+    }
+    if ext == "xv" {
+        return Format::SiestaXv;
+    }
+    if ext == "xsf" {
+        return Format::Xsf;
+    }
+    if ext == "pwi" {
+        return Format::QeIn;
+    }
     let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    if base.starts_with("data.") {
+        return Format::LammpsData;
+    }
     if base.starts_with("POSCAR") || base.starts_with("CONTCAR") {
         return Format::Poscar;
     }
@@ -112,8 +139,13 @@ pub fn format_from_name(name: &str) -> Result<Format> {
         "xdatcar" => Ok(Format::Xdatcar),
         "outcar" => Ok(Format::Outcar),
         "cif" => Ok(Format::Cif),
+        "lammps" | "lmp" | "lammps-data" => Ok(Format::LammpsData),
+        "pdb" => Ok(Format::Pdb),
+        "xv" | "siesta-xv" => Ok(Format::SiestaXv),
+        "xsf" => Ok(Format::Xsf),
+        "pwi" | "espresso-in" => Ok(Format::QeIn),
         _ => Err(FastAtomsError::invalid_argument(format!(
-            "unknown format '{}'; expected extxyz, yaml, poscar, xdatcar, outcar or cif",
+            "unknown format '{}'; expected extxyz, yaml, poscar, xdatcar, outcar, cif, lammps, pdb, xv, xsf or pwi",
             name
         ))),
     }
@@ -138,6 +170,17 @@ pub fn read(path: &str, frame: isize) -> Result<Atoms> {
         Format::Xdatcar => pick(read_xdatcar(path)?, frame, path),
         Format::Outcar => pick(read_outcar(path)?, frame, path),
         Format::Cif => pick(read_cif_frames(path, 1e-4)?, frame, path),
+        Format::LammpsData => read_lammps_data(path),
+        Format::Pdb => read_pdb(path),
+        Format::SiestaXv => {
+            let text = crate::util::text::read_text_file(std::path::Path::new(path))?;
+            crate::calculators::siesta::SiestaCalculator::parse_xv_text(&text)
+        }
+        Format::Xsf => read_xsf(path),
+        Format::QeIn => {
+            let text = crate::util::text::read_text_file(std::path::Path::new(path))?;
+            crate::calculators::quantum_espresso::QuantumEspressoCalculator::parse_structure_input(&text)
+        }
         Format::Extxyz => read_extxyz(path, frame),
     }
 }
@@ -149,6 +192,17 @@ pub fn read_frames(path: &str) -> Result<Vec<Atoms>> {
         Format::Xdatcar => read_xdatcar(path),
         Format::Outcar => read_outcar(path),
         Format::Cif => read_cif_frames(path, 1e-4),
+        Format::LammpsData => Ok(vec![read_lammps_data(path)?]),
+        Format::Pdb => Ok(vec![read_pdb(path)?]),
+        Format::SiestaXv => {
+            let text = crate::util::text::read_text_file(std::path::Path::new(path))?;
+            Ok(vec![crate::calculators::siesta::SiestaCalculator::parse_xv_text(&text)?])
+        }
+        Format::Xsf => Ok(vec![read_xsf(path)?]),
+        Format::QeIn => {
+            let text = crate::util::text::read_text_file(std::path::Path::new(path))?;
+            Ok(vec![crate::calculators::quantum_espresso::QuantumEspressoCalculator::parse_structure_input(&text)?])
+        }
         Format::Extxyz => read_extxyz_frames(path),
     }
 }
@@ -170,6 +224,16 @@ pub fn write(path: &str, atoms: &Atoms, options: ExtxyzOptions) -> Result<()> {
         Format::Yaml => write_yaml_file(path, atoms, false),
         Format::Poscar => write_poscar(path, atoms, PoscarOptions::default()),
         Format::Cif => write_cif(path, atoms, CifOptions::default()),
+        Format::LammpsData => write_lammps_data(path, atoms),
+        Format::Pdb => write_pdb(path, atoms),
+        Format::SiestaXv => {
+            let text = crate::calculators::siesta::SiestaCalculator::xv_string(atoms)?;
+            crate::util::text::write_text_file(std::path::Path::new(path), &text)
+        }
+        Format::Xsf => write_xsf(path, atoms),
+        Format::QeIn => Err(FastAtomsError::extxyz(
+            "io: writing Quantum ESPRESSO .pwi files requires pseudopotentials; use QuantumEspressoCalculator",
+        )),
         Format::Xdatcar | Format::Outcar => Err(FastAtomsError::extxyz(format!(
             "io: {} is output from a VASP run, not input to one; write a POSCAR, or an .extxyz trajectory",
             format_name(format_from_path(path))
@@ -181,41 +245,34 @@ pub fn write(path: &str, atoms: &Atoms, options: ExtxyzOptions) -> Result<()> {
 pub fn write_frames(path: &str, frames: &[Atoms], options: ExtxyzOptions) -> Result<()> {
     refuse_foreign_format(path)?;
     match format_from_path(path) {
-        Format::Cif => {
-            if frames.len() != 1 {
-                return Err(FastAtomsError::extxyz(format!(
-                    "io: a CIF data block holds one structure, so a {}-frame trajectory cannot be written to '{}'",
-                    frames.len(),
-                    path
-                )));
-            }
-            write_cif(path, &frames[0], CifOptions::default())
-        }
-        Format::Poscar => {
-            if frames.len() != 1 {
-                return Err(FastAtomsError::extxyz(format!(
-                    "io: a POSCAR holds one structure, so a {}-frame trajectory cannot be written to '{}'",
-                    frames.len(),
-                    path
-                )));
-            }
-            write_poscar(path, &frames[0], PoscarOptions::default())
-        }
+        Format::Extxyz => write_extxyz_frames(path, frames, options),
         Format::Yaml => Err(FastAtomsError::extxyz(format!(
             "io: YAML holds one structure, so a {}-frame trajectory cannot be written to '{}'. Use an .extxyz file, which is what the format is for.",
             frames.len(),
             path
         ))),
-        _ => write_extxyz_frames(path, frames, options),
+        fmt => {
+            if frames.len() != 1 {
+                return Err(FastAtomsError::extxyz(format!(
+                    "io: {} holds a single structure, so a {}-frame trajectory cannot be written to '{}'; use .extxyz",
+                    format_name(fmt),
+                    frames.len(),
+                    path
+                )));
+            }
+            write(path, &frames[0], options)
+        }
     }
 }
 
 pub fn append(path: &str, atoms: &Atoms, mut options: ExtxyzOptions) -> Result<()> {
     refuse_foreign_format(path)?;
-    if format_from_path(path) == Format::Yaml {
-        return Err(FastAtomsError::extxyz(
-            "io: a YAML file cannot be appended to; use .extxyz",
-        ));
+    let fmt = format_from_path(path);
+    if fmt != Format::Extxyz {
+        return Err(FastAtomsError::extxyz(format!(
+            "io: {} does not support frame appending; use .extxyz",
+            format_name(fmt)
+        )));
     }
     options.append = true;
     write_extxyz(path, atoms, options)

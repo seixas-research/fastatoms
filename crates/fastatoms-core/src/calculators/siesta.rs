@@ -34,6 +34,9 @@ static RESERVED_KEYS: Lazy<HashSet<&'static str>> = Lazy::new(|| {
         "fractional",
         "fdf",
         "mesh_cutoff",
+        "execution",
+        "use_cache",
+        "job_name",
     ]
     .into_iter()
     .collect()
@@ -475,6 +478,223 @@ impl SiestaCalculator {
             results.forces = forces;
         }
     }
+
+    /// Parse a SIESTA `.XV` file (lattice vectors, positions, and velocities
+    /// in Bohr and Bohr/fs) into an [`Atoms`] structure in Å and Å/fs.
+    pub fn parse_xv_text(text: &str) -> Result<Atoms> {
+        let lines = split_lines(text);
+        if lines.len() < 5 {
+            return Err(FastAtomsError::calculator(
+                "siesta: .XV file has fewer than 5 lines",
+            ));
+        }
+
+        let mut cell_mat = Mat3::default();
+        for row in 0..3 {
+            let values = scan_numbers(&lines[row]);
+            if values.len() < 3 {
+                return Err(FastAtomsError::calculator(format!(
+                    "siesta: .XV lattice line {} has fewer than 3 numbers",
+                    row + 1
+                )));
+            }
+            for col in 0..3 {
+                cell_mat[(row, col)] = values[col] * units::Bohr;
+            }
+        }
+
+        let count_vals = scan_numbers(&lines[3]);
+        if count_vals.is_empty() {
+            return Err(FastAtomsError::calculator(
+                "siesta: .XV missing atom count on line 4",
+            ));
+        }
+        let natoms = count_vals[0] as usize;
+        let mut numbers = Vec::with_capacity(natoms);
+        let mut positions = Vec::with_capacity(3 * natoms);
+        let mut velocities = Vec::with_capacity(3 * natoms);
+        let mut has_vel = false;
+
+        for line in &lines[4..] {
+            if numbers.len() >= natoms {
+                break;
+            }
+            let values = scan_numbers(line);
+            if values.len() < 5 {
+                continue;
+            }
+            let z = values[1].round() as i32;
+            numbers.push(z);
+            positions.push(values[2] * units::Bohr);
+            positions.push(values[3] * units::Bohr);
+            positions.push(values[4] * units::Bohr);
+            if values.len() >= 8 {
+                let vx = values[5] * units::Bohr / units::fs;
+                let vy = values[6] * units::Bohr / units::fs;
+                let vz = values[7] * units::Bohr / units::fs;
+                if vx != 0.0 || vy != 0.0 || vz != 0.0 {
+                    has_vel = true;
+                }
+                velocities.push(vx);
+                velocities.push(vy);
+                velocities.push(vz);
+            } else {
+                velocities.extend_from_slice(&[0.0, 0.0, 0.0]);
+            }
+        }
+
+        if numbers.len() != natoms {
+            return Err(FastAtomsError::calculator(format!(
+                "siesta: .XV declared {} atoms but found {}",
+                natoms,
+                numbers.len()
+            )));
+        }
+
+        let mut cell = crate::core::cell::Cell::default();
+        cell.set_matrix(cell_mat);
+        cell.set_pbc([true, true, true]);
+        let mut atoms = Atoms::new(numbers, positions, cell)?;
+        if has_vel {
+            atoms.set_velocities(&velocities)?;
+        }
+        Ok(atoms)
+    }
+
+    /// Serialize an [`Atoms`] structure to SIESTA `.XV` format (Bohr / Bohr/fs).
+    pub fn xv_string(atoms: &Atoms) -> Result<String> {
+        let m = atoms.cell().matrix();
+        let mut out = String::new();
+        for row in 0..3 {
+            let v = m.row(row);
+            out.push_str(&format!(
+                "  {:18.9} {:18.9} {:18.9}   0.000000000   0.000000000   0.000000000\n",
+                v.x / units::Bohr,
+                v.y / units::Bohr,
+                v.z / units::Bohr
+            ));
+        }
+        out.push_str(&format!("{:12}\n", atoms.size()));
+
+        let mut species: Vec<i32> = Vec::new();
+        for &z in atoms.numbers() {
+            if !species.contains(&z) {
+                species.push(z);
+            }
+        }
+        let velocities = atoms.velocities();
+        let vel_scale = units::fs / units::Bohr;
+        for i in 0..atoms.size() {
+            let z = atoms.number(i);
+            let idx = species.iter().position(|&s| s == z).unwrap_or(0) + 1;
+            let p = atoms.position(i);
+            out.push_str(&format!(
+                "{:4} {:4} {:18.9} {:18.9} {:18.9} {:18.9} {:18.9} {:18.9}\n",
+                idx,
+                z,
+                p.x / units::Bohr,
+                p.y / units::Bohr,
+                p.z / units::Bohr,
+                velocities[3 * i] * vel_scale,
+                velocities[3 * i + 1] * vel_scale,
+                velocities[3 * i + 2] * vel_scale
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Parse a SIESTA `.FA` forces file (atom count, then `idx fx fy fz` in eV/Å).
+    pub fn parse_fa_text(text: &str) -> Result<Vec<f64>> {
+        let lines = split_lines(text);
+        if lines.is_empty() {
+            return Err(FastAtomsError::calculator("siesta: empty .FA file"));
+        }
+        let header = scan_numbers(&lines[0]);
+        if header.is_empty() {
+            return Err(FastAtomsError::calculator(
+                "siesta: .FA missing atom count on first line",
+            ));
+        }
+        let natoms = header[0] as usize;
+        let mut forces = Vec::with_capacity(3 * natoms);
+        for line in &lines[1..] {
+            if forces.len() >= 3 * natoms {
+                break;
+            }
+            let values = scan_numbers(line);
+            if values.len() < 4 {
+                continue;
+            }
+            forces.push(values[1]);
+            forces.push(values[2]);
+            forces.push(values[3]);
+        }
+        if forces.len() != 3 * natoms {
+            return Err(FastAtomsError::calculator(format!(
+                "siesta: .FA declared {} atoms but found {} force rows",
+                natoms,
+                forces.len() / 3
+            )));
+        }
+        Ok(forces)
+    }
+
+    /// Parse a SIESTA `.EIG` eigenvalue file returning `(fermi_ev, n_bands, n_spin, n_kpts, band_gap_ev)`.
+    pub fn parse_eig_text(text: &str) -> Result<(f64, usize, usize, usize, Option<f64>)> {
+        let lines = split_lines(text);
+        if lines.len() < 2 {
+            return Err(FastAtomsError::calculator("siesta: .EIG file too short"));
+        }
+        let fermi_vals = scan_numbers(&lines[0]);
+        if fermi_vals.is_empty() {
+            return Err(FastAtomsError::calculator(
+                "siesta: .EIG missing Fermi energy on line 1",
+            ));
+        }
+        let fermi = fermi_vals[0];
+        let meta = scan_numbers(&lines[1]);
+        if meta.len() < 3 {
+            return Err(FastAtomsError::calculator(
+                "siesta: .EIG missing (nbands, nspin, nkpts) on line 2",
+            ));
+        }
+        let nbands = meta[0] as usize;
+        let nspin = meta[1] as usize;
+        let nkpts = meta[2] as usize;
+
+        let mut vbm: Option<f64> = None;
+        let mut cbm: Option<f64> = None;
+        for line in &lines[2..] {
+            let values = scan_numbers(line);
+            if values.is_empty() {
+                continue;
+            }
+            // Subsequent continuation lines contain only eigenvalues; the first
+            // line of each k-point block starts with the integer k-point index.
+            let start_idx = if values.len() > 1
+                && values[0].fract() == 0.0
+                && values[0] >= 1.0
+                && values[0] <= nkpts as f64
+                && trim(line).starts_with(|c: char| c.is_ascii_digit())
+            {
+                1
+            } else {
+                0
+            };
+            for &e in &values[start_idx..] {
+                if e <= fermi {
+                    vbm = Some(vbm.map_or(e, |cur| cur.max(e)));
+                } else {
+                    cbm = Some(cbm.map_or(e, |cur| cur.min(e)));
+                }
+            }
+        }
+        let gap = match (vbm, cbm) {
+            (Some(v), Some(c)) if c > v => Some(c - v),
+            _ => None,
+        };
+        Ok((fermi, nbands, nspin, nkpts, gap))
+    }
 }
 
 impl Calculator for SiestaCalculator {
@@ -513,6 +733,17 @@ impl Calculator for SiestaCalculator {
 
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         Some(self)
+    }
+
+    fn clone_for_directory(
+        &self,
+        subdir: Option<&Path>,
+    ) -> Result<Option<Box<dyn Calculator>>> {
+        let mut params = self.parameters().clone();
+        if let Some(dir) = subdir {
+            params.insert("directory".to_string(), Value::String(dir.display().to_string()))?;
+        }
+        Ok(Some(Box::new(SiestaCalculator::new(params)?)))
     }
 }
 
@@ -586,6 +817,35 @@ impl FileIOBackend for SiestaCalculator {
         let force_stress = directory.join(format!("{}.FORCE_STRESS", lbl));
         if force_stress.is_file() {
             Self::parse_force_stress(&read_text_file(&force_stress)?, &mut parsed);
+        } else {
+            let fa_path = directory.join(format!("{}.FA", lbl));
+            if fa_path.is_file() {
+                if let Ok(forces) = Self::parse_fa_text(&read_text_file(&fa_path)?) {
+                    parsed.forces = forces;
+                }
+            }
+        }
+        let eig_path = directory.join(format!("{}.EIG", lbl));
+        if eig_path.is_file() {
+            if let Ok((fermi, nbands, nspin, nkpts, gap)) =
+                Self::parse_eig_text(&read_text_file(&eig_path)?)
+            {
+                let _ = parsed
+                    .extra
+                    .insert("fermi_energy".to_string(), Value::Float(fermi));
+                let _ = parsed
+                    .extra
+                    .insert("nbands".to_string(), Value::Int(nbands as i64));
+                let _ = parsed
+                    .extra
+                    .insert("nspin".to_string(), Value::Int(nspin as i64));
+                let _ = parsed
+                    .extra
+                    .insert("nkpts".to_string(), Value::Int(nkpts as i64));
+                if let Some(g) = gap {
+                    let _ = parsed.extra.insert("band_gap".to_string(), Value::Float(g));
+                }
+            }
         }
         if parsed.energy.is_none() {
             return Err(self.fail(&format!(
@@ -595,5 +855,56 @@ impl FileIOBackend for SiestaCalculator {
         }
         self.state.results = parsed;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use approx::assert_abs_diff_eq;
+
+    #[test]
+    fn parses_xv_fa_and_eig_outputs() {
+        let xv = "\
+  10.0  0.0  0.0  0.0  0.0  0.0
+   0.0 10.0  0.0  0.0  0.0  0.0
+   0.0  0.0 10.0  0.0  0.0  0.0
+   2
+   1  14  0.0  0.0  0.0  0.0  0.0  0.0
+   1  14  2.5  2.5  2.5  0.1  0.0  0.0
+";
+        let atoms = SiestaCalculator::parse_xv_text(xv).unwrap();
+        assert_eq!(atoms.size(), 2);
+        assert_eq!(atoms.number(0), 14);
+        assert_abs_diff_eq!(atoms.cell().lengths().x, 10.0 * units::Bohr, epsilon = 1e-10);
+        assert_abs_diff_eq!(atoms.position(1).x, 2.5 * units::Bohr, epsilon = 1e-10);
+        assert!(atoms.has_momenta());
+
+        let xv_out = SiestaCalculator::xv_string(&atoms).unwrap();
+        let xv_back = SiestaCalculator::parse_xv_text(&xv_out).unwrap();
+        assert_eq!(xv_back.size(), 2);
+        assert_abs_diff_eq!(xv_back.cell().lengths().x, atoms.cell().lengths().x, epsilon = 1e-8);
+        assert_abs_diff_eq!(xv_back.position(1).x, atoms.position(1).x, epsilon = 1e-8);
+
+        let fa = "\
+  2
+  1   0.10  -0.20   0.30
+  2  -0.10   0.20  -0.30
+";
+        let forces = SiestaCalculator::parse_fa_text(fa).unwrap();
+        assert_eq!(forces.len(), 6);
+        assert_abs_diff_eq!(forces[0], 0.10, epsilon = 1e-12);
+        assert_abs_diff_eq!(forces[5], -0.30, epsilon = 1e-12);
+
+        let eig = "\
+ -1.500
+  4  1  2
+  1  -5.0  -2.0   0.5   2.0
+  2  -4.8  -1.9   0.6   2.1
+";
+        let (fermi, nbands, nspin, nkpts, gap) = SiestaCalculator::parse_eig_text(eig).unwrap();
+        assert_abs_diff_eq!(fermi, -1.5, epsilon = 1e-12);
+        assert_eq!((nbands, nspin, nkpts), (4, 1, 2));
+        assert_abs_diff_eq!(gap.unwrap(), 2.4, epsilon = 1e-12);
     }
 }

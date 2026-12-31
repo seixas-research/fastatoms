@@ -6,7 +6,7 @@ pub mod bulk {
     use crate::core::elements::{reference_state, try_number_from_symbol};
     use crate::core::vec3::{Mat3, Vec3};
     use crate::error::{FastAtomsError, Result};
-    use crate::phonon::supercell::make_supercell;
+    use crate::core::supercell::make_supercell;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub enum Lattice {
@@ -526,7 +526,7 @@ pub mod surface {
     use crate::core::vec3::{cross, dot, Mat3, Vec3};
     use crate::error::{FastAtomsError, Result};
     use crate::io::parameters::Value;
-    use crate::phonon::supercell::make_supercell;
+    use crate::core::supercell::make_supercell;
 
     fn gcd_i32(mut a: i32, mut b: i32) -> i32 {
         a = a.abs();

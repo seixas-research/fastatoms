@@ -1,5 +1,7 @@
 pub mod atoms;
+pub mod checkpoint;
 pub mod neighbor_list;
+pub mod supercell;
 
 pub mod vec3 {
     use std::ops::{

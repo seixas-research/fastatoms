@@ -1013,6 +1013,9 @@ pub fn run_md(
     let mut working = atoms.to_core_cloned()?;
     let res = py.detach(|| dyn_.run(&mut working, steps));
     atoms.write_back(working)?;
+    if let Some(err) = take_stashed_py_err() {
+        return Err(err);
+    }
     Ok(PyDynamicsResult {
         inner: res.map_err(to_py_err)?,
     })
@@ -1157,6 +1160,225 @@ pub fn run_deck_make_dynamics(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Enhanced Sampling & BiasCalculator bindings
+// ---------------------------------------------------------------------------
+
+#[pyclass(name = "CollectiveVariable", from_py_object)]
+#[derive(Clone)]
+pub struct PyCollectiveVariable {
+    inner: fastatoms_core::md::enhanced::CollectiveVariable,
+}
+
+#[pymethods]
+impl PyCollectiveVariable {
+    #[staticmethod]
+    fn distance(i: usize, j: usize) -> Self {
+        Self {
+            inner: fastatoms_core::md::enhanced::CollectiveVariable::Distance { i, j },
+        }
+    }
+
+    #[staticmethod]
+    fn bond_angle(i: usize, j: usize, k: usize) -> Self {
+        Self {
+            inner: fastatoms_core::md::enhanced::CollectiveVariable::BondAngle { i, j, k },
+        }
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (i, targets, r0, n=6, m=12))]
+    fn coordination(i: usize, targets: Vec<usize>, r0: f64, n: u32, m: u32) -> Self {
+        Self {
+            inner: fastatoms_core::md::enhanced::CollectiveVariable::Coordination {
+                i,
+                targets,
+                r0,
+                n,
+                m,
+            },
+        }
+    }
+
+    fn evaluate<'py>(&self, py: Python<'py>, atoms: &PyAtoms) -> PyResult<(f64, Bound<'py, PyArray2<f64>>)> {
+        let snap = atoms.to_core_cloned()?;
+        let (val, grads) = self.inner.evaluate(&snap).map_err(to_py_err)?;
+        let mut flat = vec![0.0; 3 * snap.size()];
+        for (idx, g) in grads {
+            flat[3 * idx] += g.x;
+            flat[3 * idx + 1] += g.y;
+            flat[3 * idx + 2] += g.z;
+        }
+        Ok((val, crate::helpers::vec_to_array2(py, flat, snap.size(), 3)?))
+    }
+}
+
+#[pyclass(name = "UmbrellaBias", from_py_object)]
+#[derive(Clone)]
+pub struct PyUmbrellaBias {
+    inner: Arc<Mutex<fastatoms_core::md::enhanced::UmbrellaBias>>,
+}
+
+#[pymethods]
+impl PyUmbrellaBias {
+    #[new]
+    fn new(cv: &PyCollectiveVariable, target: f64, spring_k: f64) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(fastatoms_core::md::enhanced::UmbrellaBias::new(
+                cv.inner.clone(),
+                target,
+                spring_k,
+            ))),
+        }
+    }
+
+    fn evaluate<'py>(
+        &self,
+        py: Python<'py>,
+        atoms: &PyAtoms,
+    ) -> PyResult<(f64, f64, Bound<'py, PyArray2<f64>>)> {
+        let snap = atoms.to_core_cloned()?;
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("umbrella mutex poisoned"))?;
+        let (s, e, f) = guard.evaluate(&snap).map_err(to_py_err)?;
+        Ok((s, e, crate::helpers::vec_to_array2(py, f, snap.size(), 3)?))
+    }
+}
+
+#[pyclass(name = "MetadynamicsBias", from_py_object)]
+#[derive(Clone)]
+pub struct PyMetadynamicsBias {
+    inner: Arc<Mutex<fastatoms_core::md::enhanced::MetadynamicsBias>>,
+}
+
+#[pymethods]
+impl PyMetadynamicsBias {
+    #[new]
+    #[pyo3(signature = (cv, hill_height_ev, hill_width, stride=1, temperature_k=300.0, bias_factor=None))]
+    fn new(
+        cv: &PyCollectiveVariable,
+        hill_height_ev: f64,
+        hill_width: f64,
+        stride: usize,
+        temperature_k: f64,
+        bias_factor: Option<f64>,
+    ) -> PyResult<Self> {
+        let mut meta = fastatoms_core::md::enhanced::MetadynamicsBias::new(
+            cv.inner.clone(),
+            hill_height_ev,
+            hill_width,
+            stride,
+            temperature_k,
+        );
+        if let Some(gamma) = bias_factor {
+            meta = meta.well_tempered(gamma).map_err(to_py_err)?;
+        }
+        Ok(Self {
+            inner: Arc::new(Mutex::new(meta)),
+        })
+    }
+
+    fn deposit(&self, s: f64) -> PyResult<(f64, f64, f64)> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("metadynamics mutex poisoned"))?;
+        let h = guard.deposit(s);
+        Ok((h.center, h.height_ev, h.width))
+    }
+
+    fn potential_and_deriv(&self, s: f64) -> PyResult<(f64, f64)> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("metadynamics mutex poisoned"))?;
+        Ok(guard.potential_and_deriv(s))
+    }
+
+    #[getter]
+    fn hill_count(&self) -> PyResult<usize> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("metadynamics mutex poisoned"))?;
+        Ok(guard.hills.len())
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (windows, temperature_k, bins, s_min, s_max, max_iters=500, tolerance=1e-6))]
+fn wham_1d<'py>(
+    py: Python<'py>,
+    windows: Vec<(PyRef<'py, PyUmbrellaBias>, Vec<f64>)>,
+    temperature_k: f64,
+    bins: usize,
+    s_min: f64,
+    s_max: f64,
+    max_iters: usize,
+    tolerance: f64,
+) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>)> {
+    let mut owned: Vec<(fastatoms_core::md::enhanced::UmbrellaBias, Vec<f64>)> =
+        Vec::with_capacity(windows.len());
+    for (bias, samples) in windows {
+        let guard = bias
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("umbrella mutex poisoned"))?;
+        owned.push((guard.clone(), samples));
+    }
+    let refs: Vec<(fastatoms_core::md::enhanced::UmbrellaBias, &[f64])> = owned
+        .iter()
+        .map(|(b, s)| (b.clone(), s.as_slice()))
+        .collect();
+    let (centers, fes) = fastatoms_core::md::enhanced::wham_1d(
+        &refs,
+        temperature_k,
+        bins,
+        s_min,
+        s_max,
+        max_iters,
+        tolerance,
+    )
+    .map_err(to_py_err)?;
+    Ok((vec_to_array1(py, centers), vec_to_array1(py, fes)))
+}
+
+#[pyclass(name = "BiasCalculator", extends = crate::bind_calculators::PyCalculator)]
+pub struct PyBiasCalculator;
+
+#[pymethods]
+impl PyBiasCalculator {
+    #[new]
+    fn new(
+        py: Python<'_>,
+        base: &Bound<'_, PyAny>,
+        biases: &Bound<'_, PyAny>,
+    ) -> PyResult<PyClassInitializer<Self>> {
+        let base_arc = crate::bind_calculators::calculator_from_py(py, base)?;
+        let mut bias_arcs: Vec<Arc<Mutex<dyn fastatoms_core::calculators::bias::BiasPotential>>> =
+            Vec::new();
+        for item in biases.try_iter()? {
+            let obj = item?;
+            if let Ok(u) = obj.extract::<PyRef<'_, PyUmbrellaBias>>() {
+                bias_arcs.push(u.inner.clone());
+            } else if let Ok(m) = obj.extract::<PyRef<'_, PyMetadynamicsBias>>() {
+                bias_arcs.push(m.inner.clone());
+            } else {
+                return Err(pyo3::exceptions::PyTypeError::new_err(
+                    "BiasCalculator: biases must be UmbrellaBias or MetadynamicsBias instances",
+                ));
+            }
+        }
+        let calc = fastatoms_core::calculators::bias::BiasCalculator::new(base_arc, bias_arcs);
+        Ok(
+            PyClassInitializer::from(crate::bind_calculators::PyCalculator::from_builtin(calc))
+                .add_subclass(Self),
+        )
+    }
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDynamicsStopReason>()?;
     m.add_class::<PyDynamicsStep>()?;
@@ -1185,6 +1407,12 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDynamics>()?;
     m.add_function(wrap_pyfunction!(make_dynamics, m)?)?;
     m.add_function(wrap_pyfunction!(run_md, m)?)?;
+
+    m.add_class::<PyCollectiveVariable>()?;
+    m.add_class::<PyUmbrellaBias>()?;
+    m.add_class::<PyMetadynamicsBias>()?;
+    m.add_class::<PyBiasCalculator>()?;
+    m.add_function(wrap_pyfunction!(wham_1d, m)?)?;
 
     m.add_function(wrap_pyfunction!(maxwell_boltzmann, m)?)?;
     m.add_function(wrap_pyfunction!(rescale_to_temperature, m)?)?;

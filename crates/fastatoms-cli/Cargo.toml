@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [[bin]]
+name = "fastatoms"
+path = "src/bin/fastatoms.rs"
+
+[[bin]]
 name = "fastatoms-run"
 path = "src/bin/fastatoms-run.rs"
 
@@ -15,3 +19,4 @@ path = "src/bin/fastatoms-interpolate.rs"
 [dependencies]
 fastatoms-core = { path = "../fastatoms-core" }
 clap.workspace = true
+serde_yaml.workspace = true

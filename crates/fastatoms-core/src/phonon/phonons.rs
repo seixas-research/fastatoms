@@ -3,6 +3,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use num_complex::Complex64;
+use rayon::prelude::*;
 
 use crate::calculators::Calculator;
 use crate::core::atoms::Atoms;
@@ -67,6 +68,28 @@ pub struct PhononModes {
     pub eigenvectors: ComplexMatrix,
 }
 
+/// Phonon dispersion evaluated along a high-symmetry reciprocal-space path.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BandStructureResult {
+    pub qpoints: Vec<Vec3>,
+    pub distances: Vec<f64>,
+    pub special_distances: Vec<f64>,
+    pub special_labels: Vec<String>,
+    pub path: String,
+    pub frequencies: Vec<Vec<f64>>,
+}
+
+/// Phonon frequencies (and optional eigenvectors) on a uniform q-mesh.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PhononMesh {
+    pub mesh: [usize; 3],
+    pub unit_cell_size: usize,
+    pub qpoints: Vec<Vec3>,
+    pub weights: Vec<usize>,
+    pub frequencies: Vec<Vec<f64>>,
+    pub eigenvectors: Option<Vec<ComplexMatrix>>,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct DisplacementGroup {
     atom: usize,
@@ -86,6 +109,7 @@ pub struct Phonons {
     force_constants: ForceConstants,
     equilibrium_forces: Vec<f64>,
     shortest_vectors: Vec<Vec<([i32; 3], f64)>>,
+    nac: Option<crate::phonon::nac::NacParameters>,
 }
 
 impl Phonons {
@@ -130,6 +154,7 @@ impl Phonons {
             force_constants: ForceConstants::default(),
             equilibrium_forces: Vec::new(),
             shortest_vectors: Vec::new(),
+            nac: None,
         };
         out.build_displacements()?;
         out.build_shortest_vectors();
@@ -154,6 +179,15 @@ impl Phonons {
 
     pub fn symmetry(&self) -> &SymmetryDataset {
         &self.symmetry
+    }
+
+    /// Attach Born effective charges and dielectric tensor for LO-TO splitting.
+    pub fn set_nac(&mut self, nac: Option<crate::phonon::nac::NacParameters>) {
+        self.nac = nac;
+    }
+
+    pub fn nac(&self) -> Option<&crate::phonon::nac::NacParameters> {
+        self.nac.as_ref()
     }
 
     pub fn supercell_matrix(&self) -> Result<Mat3> {
@@ -290,21 +324,76 @@ impl Phonons {
                 self.fail("no calculator: attach one to the structure or pass it to run()")
             })?,
         };
+        let mut batch = crate::calculators::batch::ParallelBatchCalculator::new(calc);
+        self.run_batch(&mut batch)
+    }
 
-        let mut reference = self.supercell.atoms.clone();
-        reference.set_calculator(Some(calc.clone()));
-        self.equilibrium_forces = reference.get_forces()?;
-
-        let mut forces = Vec::with_capacity(self.displacements.len());
-        for d in &self.displacements {
-            let mut moved = self.supercell.atoms.clone();
-            moved.set_calculator(Some(calc.clone()));
-            let pos = moved.position(d.atom) + d.vector;
-            moved.set_position(d.atom, pos);
-            forces.push(moved.get_forces()?);
+    /// Evaluate all symmetry-reduced finite displacements using a
+    /// [`BatchCalculator`] (parallel `rayon`, isolated DFT subdirectories, or
+    /// batched MLIP evaluation).
+    pub fn run_batch(
+        &mut self,
+        batch: &mut dyn crate::calculators::batch::BatchCalculator,
+    ) -> Result<()> {
+        let props = crate::calculators::batch::PropertySet::FORCES;
+        if !self.central_differences() {
+            let mut ref_batch = vec![self.supercell.atoms.clone()];
+            let res = batch.calculate_batch(&mut ref_batch, props)?;
+            self.equilibrium_forces = res[0].forces.clone();
+        } else {
+            // Central differences cancel F(0) identically; no redundant equilibrium call needed.
+            self.equilibrium_forces = vec![0.0; 3 * self.supercell.size()];
         }
 
+        let mut structures: Vec<Atoms> = self
+            .displacements
+            .iter()
+            .map(|d| {
+                let mut moved = self.supercell.atoms.clone();
+                let pos = moved.position(d.atom) + d.vector;
+                moved.set_position(d.atom, pos);
+                moved
+            })
+            .collect();
+
+        let results = batch.calculate_batch(&mut structures, props)?;
+        let forces: Vec<Vec<f64>> = results.into_iter().map(|r| r.forces).collect();
         self.solve_force_constants(&forces)
+    }
+
+    /// Import precomputed harmonic force constants directly (either compact
+    /// `unit_cell_size × supercell_size` or full `supercell_size × supercell_size`),
+    /// enabling analysis/bands/DOS/BTE from saved `.fa_fc2` or Phonopy files
+    /// without re-running displacements.
+    pub fn set_force_constants(&mut self, force_constants: ForceConstants) -> Result<()> {
+        let np = self.supercell.unit_cell_size;
+        let ns = self.supercell.size();
+        let mut compact = if force_constants.rows() == np && force_constants.columns() == ns {
+            force_constants
+        } else if force_constants.rows() == ns && force_constants.columns() == ns {
+            let mut out = ForceConstants::new(np, ns);
+            for a in 0..np {
+                for j in 0..ns {
+                    *out.block_mut(a, j) = *force_constants.block(a, j);
+                }
+            }
+            out
+        } else {
+            return Err(self.fail(&format!(
+                "set_force_constants: expected ({}x{}) or ({}x{}), got ({}x{})",
+                np,
+                ns,
+                ns,
+                ns,
+                force_constants.rows(),
+                force_constants.columns()
+            )));
+        };
+        if self.acoustic_sum_rule() {
+            compact.apply_acoustic_sum_rule();
+        }
+        self.force_constants = compact;
+        Ok(())
     }
 
     pub fn set_forces(
@@ -354,6 +443,12 @@ impl Phonons {
             largest = largest.max(Vec3::load(chunk).norm());
         }
         largest
+    }
+
+    /// Borrow the precomputed Wigner-Seitz shortest-vector table for use by
+    /// downstream modules (e.g., analytical group velocities).
+    pub(crate) fn shortest_vectors_ref(&self) -> &[Vec<([i32; 3], f64)>] {
+        &self.shortest_vectors
     }
 
     fn solve_force_constants(&mut self, forces: &[Vec<f64>]) -> Result<()> {
@@ -545,6 +640,16 @@ impl Phonons {
     }
 
     pub fn dynamical_matrix(&self, q: &Vec3) -> Result<ComplexMatrix> {
+        self.dynamical_matrix_with_direction(q, None)
+    }
+
+    /// Construct `D(q)` with optional Cartesian direction `q_dir` for the
+    /// non-analytical LO-TO correction at `q -> 0`.
+    pub fn dynamical_matrix_with_direction(
+        &self,
+        q: &Vec3,
+        q_dir: Option<Vec3>,
+    ) -> Result<ComplexMatrix> {
         let constants = self.force_constants()?;
         let natoms = self.supercell.unit_cell_size;
         let total = self.supercell.size();
@@ -574,12 +679,66 @@ impl Phonons {
             }
         }
 
+        if let Some(ref nac) = self.nac {
+            let recip = self.unit_cell.cell().reciprocal();
+            // `Cell::reciprocal()` is A^{-T} (cycles/Å); convert to rad/Å via `TAU`.
+            let q_cart = q_dir.unwrap_or_else(|| (*q * recip) * TAU);
+            if q_cart.norm() > 1e-12 {
+                let corr = nac.correction(&masses, self.unit_cell.volume(), q_cart)?;
+                let dst = matrix.data_mut();
+                let src = corr.data();
+                match nac.mode {
+                    crate::phonon::nac::NacMode::Bulk3D => {
+                        // Wang et al. (2010) supercell-weighted NAC interpolation:
+                        // equals exact D^NA(q_hat) as q -> 0 and vanishes at
+                        // commensurate nonzero supercell wavevectors.
+                        let inv_nsc = 1.0 / (self.supercell.cell_count.max(1) as f64);
+                        for a in 0..natoms {
+                            let mut phase_sum = vec![Complex64::new(0.0, 0.0); natoms];
+                            for j in 0..total {
+                                let b = self.supercell.unit_cell_index[j];
+                                let mut phase = Complex64::new(0.0, 0.0);
+                                for &(lattice, weight) in &self.shortest_vectors[a * total + j] {
+                                    let angle = TAU
+                                        * (q.x * (lattice[0] as f64)
+                                            + q.y * (lattice[1] as f64)
+                                            + q.z * (lattice[2] as f64));
+                                    phase += weight * Complex64::new(angle.cos(), angle.sin());
+                                }
+                                phase_sum[b] += phase;
+                            }
+                            for b in 0..natoms {
+                                let w = phase_sum[b] * inv_nsc;
+                                for alpha in 0..3 {
+                                    for beta in 0..3 {
+                                        let idx = (3 * a + alpha) * (3 * natoms) + (3 * b + beta);
+                                        dst[idx] += src[idx] * w;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    crate::phonon::nac::NacMode::Slab2D { .. } => {
+                        for (d, s) in dst.iter_mut().zip(src.iter()) {
+                            *d += *s;
+                        }
+                    }
+                }
+            }
+        }
+
         matrix.hermitize();
         Ok(matrix)
     }
 
     pub fn modes(&self, q: &Vec3) -> Result<PhononModes> {
-        let dynmat = self.dynamical_matrix(q)?;
+        self.modes_with_direction(q, None)
+    }
+
+    /// Evaluate phonon frequencies and eigenvectors at `q` with an optional
+    /// Cartesian approach direction `q_dir` for LO-TO splitting at `Γ`.
+    pub fn modes_with_direction(&self, q: &Vec3, q_dir: Option<Vec3>) -> Result<PhononModes> {
+        let dynmat = self.dynamical_matrix_with_direction(q, q_dir)?;
         let decomposition = hermitian_eigen_default(&dynmat);
         let to_thz = frequency_to_terahertz();
         let frequencies = decomposition
@@ -606,32 +765,237 @@ impl Phonons {
     }
 
     pub fn band_structure(&self, path: &[Vec3]) -> Result<Vec<Vec<f64>>> {
-        let mut bands = Vec::with_capacity(path.len());
-        for q in path {
-            bands.push(self.frequencies(q)?);
-        }
-        Ok(bands)
+        let _ = self.force_constants()?;
+        let recip = self.unit_cell.cell().reciprocal();
+        let has_nac = self.nac.is_some();
+        (0..path.len())
+            .into_par_iter()
+            .map(|idx| {
+                let q = &path[idx];
+                let q_dir = if has_nac && q.norm() < 1e-12 {
+                    // Infer Γ approach direction from an adjacent non-Γ path point.
+                    let neighbor = if idx + 1 < path.len() && path[idx + 1].norm() > 1e-12 {
+                        Some(path[idx + 1])
+                    } else if idx > 0 && path[idx - 1].norm() > 1e-12 {
+                        Some(path[idx - 1])
+                    } else {
+                        None
+                    };
+                    neighbor.map(|qn| (qn * recip) * TAU)
+                } else {
+                    None
+                };
+                Ok(self.modes_with_direction(q, q_dir)?.frequencies)
+            })
+            .collect()
+    }
+
+    /// Compute phonon dispersion along an automatic (or explicit) high-symmetry
+    /// path generated by `electronic::bandpath`, parallelized over q-points.
+    pub fn auto_band_structure(
+        &self,
+        path: Option<&str>,
+        points: i32,
+    ) -> Result<BandStructureResult> {
+        let _ = self.force_constants()?;
+        let tol = self.symmetry_tolerance()?;
+        let chosen = match path {
+            Some(p) if !p.is_empty() => p.to_string(),
+            _ => crate::electronic::bandpath::default_path(self.unit_cell.cell(), tol)?,
+        };
+        let bp = crate::electronic::bandpath::bandpath(self.unit_cell.cell(), &chosen, points, tol)?;
+        let frequencies = self.band_structure(&bp.kpoints)?;
+        Ok(BandStructureResult {
+            qpoints: bp.kpoints,
+            distances: bp.distances,
+            special_distances: bp.special_distances,
+            special_labels: bp.special_labels,
+            path: bp.path,
+            frequencies,
+        })
     }
 
     pub fn mesh_frequencies(&self, n1: i32, n2: i32, n3: i32) -> Result<Vec<f64>> {
         if n1 < 1 || n2 < 1 || n3 < 1 {
             return Err(self.fail("the mesh must have at least one point along each direction"));
         }
-        let mut all =
-            Vec::with_capacity((n1 as usize) * (n2 as usize) * (n3 as usize) * 3 * self.supercell.unit_cell_size);
+        let _ = self.force_constants()?;
+        let nq = (n1 as usize) * (n2 as usize) * (n3 as usize);
+        let qpoints: Vec<Vec3> = (0..nq)
+            .map(|idx| {
+                let k = (idx % n3 as usize) as f64;
+                let j = ((idx / n3 as usize) % n2 as usize) as f64;
+                let i = (idx / (n2 as usize * n3 as usize)) as f64;
+                Vec3::new(i / n1 as f64, j / n2 as f64, k / n3 as f64)
+            })
+            .collect();
+
+        let per_q: Result<Vec<Vec<f64>>> = qpoints.par_iter().map(|q| self.frequencies(q)).collect();
+        let mut all = Vec::with_capacity(nq * 3 * self.supercell.unit_cell_size);
+        for freqs in per_q? {
+            all.extend(freqs);
+        }
+        Ok(all)
+    }
+
+    /// Evaluate phonon frequencies (and optionally eigenvectors) on an
+    /// `n1 x n2 x n3` uniform Gamma-centred q-mesh in parallel with `rayon`.
+    pub fn compute_mesh(
+        &self,
+        n1: usize,
+        n2: usize,
+        n3: usize,
+        with_eigenvectors: bool,
+    ) -> Result<PhononMesh> {
+        if n1 == 0 || n2 == 0 || n3 == 0 {
+            return Err(self.fail("the mesh must have at least one point along each direction"));
+        }
+        let _ = self.force_constants()?;
+        let nq = n1 * n2 * n3;
+        let qpoints: Vec<Vec3> = (0..nq)
+            .map(|idx| {
+                let k = (idx % n3) as f64;
+                let j = ((idx / n3) % n2) as f64;
+                let i = (idx / (n2 * n3)) as f64;
+                Vec3::new(i / n1 as f64, j / n2 as f64, k / n3 as f64)
+            })
+            .collect();
+
+        let solved: Result<Vec<PhononModes>> =
+            qpoints.par_iter().map(|q| self.modes(q)).collect();
+        let solved = solved?;
+        let mut frequencies = Vec::with_capacity(nq);
+        let mut eigenvectors = if with_eigenvectors {
+            Some(Vec::with_capacity(nq))
+        } else {
+            None
+        };
+        for m in solved {
+            frequencies.push(m.frequencies);
+            if let Some(ref mut vecs) = eigenvectors {
+                vecs.push(m.eigenvectors);
+            }
+        }
+        Ok(PhononMesh {
+            mesh: [n1, n2, n3],
+            unit_cell_size: self.supercell.unit_cell_size,
+            qpoints,
+            weights: vec![1; nq],
+            frequencies,
+            eigenvectors,
+        })
+    }
+
+    /// Evaluate a symmetry-reduced irreducible Brillouin zone (IBZ) q-mesh
+    /// using the crystal point-group rotations plus time-reversal symmetry
+    /// (`q ~ -q`), returning exact integer multiplicity weights.
+    pub fn compute_ibz_mesh(
+        &self,
+        n1: usize,
+        n2: usize,
+        n3: usize,
+        with_eigenvectors: bool,
+    ) -> Result<PhononMesh> {
+        if n1 == 0 || n2 == 0 || n3 == 0 {
+            return Err(self.fail("the mesh must have at least one point along each direction"));
+        }
+        let _ = self.force_constants()?;
+        let tol = self.symmetry_tolerance()?;
+        let ops = crate::phonon::symmetry::find_symmetry(&self.unit_cell, tol)
+            .map(|ds| ds.operations)
+            .unwrap_or_default();
+
+        let fold_checked = |q: Vec3| -> Option<[i64; 3]> {
+            let wrap = |x: f64, n: usize| -> Option<i64> {
+                let scaled = x * n as f64;
+                let rounded = scaled.round();
+                if (scaled - rounded).abs() > 1e-5 {
+                    return None;
+                }
+                let m = n as i64;
+                let idx = ((rounded as i64 % m) + m) % m;
+                Some(idx)
+            };
+            Some([wrap(q.x, n1)?, wrap(q.y, n2)?, wrap(q.z, n3)?])
+        };
+
+        // Keep only point-group rotations that map the [n1, n2, n3] mesh onto itself.
+        // Because `phonon::symmetry` uses row-vector real-space rotations `s' = s * W`
+        // (`W G W^T = G`), reciprocal-space column vectors transform isometrically as
+        // `q' = W * q` (since `W^T G^{-1} W = G^{-1}`).
+        let basis_q = [
+            Vec3::new(1.0 / n1 as f64, 0.0, 0.0),
+            Vec3::new(0.0, 1.0 / n2 as f64, 0.0),
+            Vec3::new(0.0, 0.0, 1.0 / n3 as f64),
+        ];
+        let valid_rots: Vec<Mat3> = ops
+            .iter()
+            .map(|op| op.rotation)
+            .filter(|rot| basis_q.iter().all(|&bq| fold_checked(*rot * bq).is_some()))
+            .collect();
+
+        let mut orbits: std::collections::BTreeMap<[i64; 3], usize> =
+            std::collections::BTreeMap::new();
         for i in 0..n1 {
             for j in 0..n2 {
                 for k in 0..n3 {
-                    let q = Vec3::new(
-                        (i as f64) / (n1 as f64),
-                        (j as f64) / (n2 as f64),
-                        (k as f64) / (n3 as f64),
-                    );
-                    all.extend(self.frequencies(&q)?);
+                    let q = Vec3::new(i as f64 / n1 as f64, j as f64 / n2 as f64, k as f64 / n3 as f64);
+                    let mut rep = [i as i64, j as i64, k as i64];
+                    for sign in [1.0f64, -1.0f64] {
+                        let qs = q * sign;
+                        if let Some(key_s) = fold_checked(qs) {
+                            if key_s < rep {
+                                rep = key_s;
+                            }
+                        }
+                        for rot in &valid_rots {
+                            if let Some(key) = fold_checked(*rot * qs) {
+                                if key < rep {
+                                    rep = key;
+                                }
+                            }
+                        }
+                    }
+                    *orbits.entry(rep).or_insert(0) += 1;
                 }
             }
         }
-        Ok(all)
+
+        let mut qpoints = Vec::with_capacity(orbits.len());
+        let mut weights = Vec::with_capacity(orbits.len());
+        for (key, w) in orbits {
+            qpoints.push(Vec3::new(
+                key[0] as f64 / n1 as f64,
+                key[1] as f64 / n2 as f64,
+                key[2] as f64 / n3 as f64,
+            ));
+            weights.push(w);
+        }
+
+        let solved: Result<Vec<PhononModes>> =
+            qpoints.par_iter().map(|q| self.modes(q)).collect();
+        let solved = solved?;
+        let mut frequencies = Vec::with_capacity(qpoints.len());
+        let mut eigenvectors = if with_eigenvectors {
+            Some(Vec::with_capacity(qpoints.len()))
+        } else {
+            None
+        };
+        for m in solved {
+            frequencies.push(m.frequencies);
+            if let Some(ref mut vecs) = eigenvectors {
+                vecs.push(m.eigenvectors);
+            }
+        }
+
+        Ok(PhononMesh {
+            mesh: [n1, n2, n3],
+            unit_cell_size: self.supercell.unit_cell_size,
+            qpoints,
+            weights,
+            frequencies,
+            eigenvectors,
+        })
     }
 
     pub fn to_string_repr(&self) -> String {
@@ -647,6 +1011,31 @@ impl Phonons {
         }
         out.push_str(&format!(", {})", self.symmetry.summary()));
         out
+    }
+
+    /// Enforce translational ASR, Born–Huang rotational invariance, and Huang
+    /// conditions on this phonon object's internal `FC2` using its Wigner–Seitz
+    /// shortest-vector periodic images.
+    pub fn enforce_rotational_invariance(
+        &mut self,
+        method: crate::phonon::rotational::RotationalMethod,
+    ) -> Result<crate::phonon::rotational::RotationalReport> {
+        if !self.has_force_constants() {
+            return Err(self.fail("no force constants computed yet"));
+        }
+        let rel = crate::phonon::rotational::RelativeVectors::from_shortest_vectors(
+            self.force_constants.rows(),
+            self.force_constants.columns(),
+            self.unit_cell.positions(),
+            &self.supercell.unit_cell_index,
+            self.unit_cell.cell().matrix(),
+            &self.shortest_vectors,
+        )?;
+        crate::phonon::rotational::enforce_rotational_invariance(
+            &mut self.force_constants,
+            &rel,
+            method,
+        )
     }
 }
 
@@ -740,4 +1129,200 @@ pub fn make_phonons_from_simulation(
     simulation: &SimulationParameters,
 ) -> Result<Phonons> {
     make_phonons_from_spec(unit_cell, &simulation.phonon)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::calculators::LennardJonesCalculator;
+    use crate::core::cell::Cell;
+    use approx::assert_abs_diff_eq;
+
+    #[test]
+    fn symmetrized_asr_enforces_translation_and_transpose_symmetry() {
+        let mut fc = ForceConstants::new(3, 3);
+        fc.set(0, 0, 1, 0, -1.2);
+        fc.set(1, 0, 0, 0, -1.0); // asymmetric noise
+        fc.set(0, 1, 2, 2, 0.35);
+        fc.set(2, 2, 0, 1, 0.25);
+        fc.set(1, 1, 2, 1, -0.7);
+        fc.set(2, 1, 1, 1, -0.9);
+
+        assert!(fc.symmetry_violation() > 0.05);
+        assert!(fc.acoustic_sum_violation() > 0.5);
+
+        let iters = fc.apply_symmetrized_acoustic_sum_rule(20, 1e-12);
+        assert!(iters >= 1 && iters <= 20);
+        assert!(fc.acoustic_sum_violation() < 1e-12);
+        assert!(fc.symmetry_violation() < 1e-12);
+    }
+
+    #[test]
+    fn parallel_band_structure_auto_path_and_mesh_work() {
+        let ar = Atoms::from_symbols(&["Ar".into()], vec![0.0, 0.0, 0.0], Cell::cubic(5.26))
+            .unwrap();
+        let mut params = Value::empty_map();
+        params
+            .insert(
+                "supercell".to_string(),
+                Value::List(vec![Value::Int(2), Value::Int(2), Value::Int(2)]),
+            )
+            .unwrap();
+        params
+            .insert("displacement".to_string(), Value::Float(0.01))
+            .unwrap();
+        let mut ph = Phonons::new(ar, params).unwrap();
+
+        let mut lj_params = Value::empty_map();
+        lj_params
+            .insert("epsilon".to_string(), Value::Float(0.0103))
+            .unwrap();
+        lj_params
+            .insert("sigma".to_string(), Value::Float(3.40))
+            .unwrap();
+        lj_params
+            .insert("cutoff".to_string(), Value::Float(8.0))
+            .unwrap();
+        let calc: Arc<Mutex<dyn Calculator>> =
+            Arc::new(Mutex::new(LennardJonesCalculator::new(lj_params).unwrap()));
+        ph.run(Some(calc)).unwrap();
+
+        let path = vec![
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.5, 0.0, 0.0),
+            Vec3::new(0.5, 0.5, 0.0),
+        ];
+        let bands = ph.band_structure(&path).unwrap();
+        assert_eq!(bands.len(), 3);
+        for (q, b) in path.iter().zip(bands.iter()) {
+            let single = ph.frequencies(q).unwrap();
+            for (x, y) in b.iter().zip(single.iter()) {
+                assert_abs_diff_eq!(*x, *y, epsilon = 1e-12);
+            }
+        }
+
+        let auto = ph.auto_band_structure(Some("GXM"), 15).unwrap();
+        assert_eq!(auto.qpoints.len(), auto.frequencies.len());
+        assert_eq!(auto.distances.len(), auto.qpoints.len());
+        assert!(!auto.special_labels.is_empty());
+        for &w in &auto.frequencies[0] {
+            assert_abs_diff_eq!(w, 0.0, epsilon = 1e-5);
+        }
+
+        let mesh = ph.mesh_frequencies(2, 2, 2).unwrap();
+        assert_eq!(mesh.len(), 8 * 3);
+
+        let full_mesh = ph.compute_mesh(4, 4, 4, false).unwrap();
+        let ibz = ph.compute_ibz_mesh(4, 4, 4, false).unwrap();
+        assert!(ibz.qpoints.len() < full_mesh.qpoints.len());
+        assert_eq!(ibz.weights.iter().sum::<usize>(), 64);
+
+        let tet = crate::phonon::dos::compute_dos_tetrahedron(&full_mesh, None, None, 201).unwrap();
+        assert!(tet.integral() > 2.8 && tet.integral() < 3.2);
+    }
+
+    #[test]
+    fn hexagonal_ibz_mesh_preserves_phonon_frequencies_and_total_weight() {
+        // 2D/3D hexagonal lattice (gamma = 120°) where W^T != W^{-1} in fractional coordinates.
+        let a = 3.5;
+        let c = 6.0;
+        let cell = Cell::new(
+            Mat3::new(a, 0.0, 0.0, -0.5 * a, 0.5 * 3.0f64.sqrt() * a, 0.0, 0.0, 0.0, c),
+            [true, true, true],
+        );
+        let atoms = Atoms::from_symbols(&["Ar".into()], vec![0.0, 0.0, 0.0], cell).unwrap();
+        let mut params = Value::empty_map();
+        params
+            .insert(
+                "supercell".to_string(),
+                Value::List(vec![Value::Int(2), Value::Int(2), Value::Int(2)]),
+            )
+            .unwrap();
+        params
+            .insert("displacement".to_string(), Value::Float(0.01))
+            .unwrap();
+        let mut ph = Phonons::new(atoms, params).unwrap();
+        let mut lj_params = Value::empty_map();
+        lj_params.insert("epsilon".to_string(), Value::Float(0.0103)).unwrap();
+        lj_params.insert("sigma".to_string(), Value::Float(3.40)).unwrap();
+        lj_params.insert("cutoff".to_string(), Value::Float(8.0)).unwrap();
+        let calc: Arc<Mutex<dyn Calculator>> =
+            Arc::new(Mutex::new(LennardJonesCalculator::new(lj_params).unwrap()));
+        ph.run(Some(calc)).unwrap();
+
+        let full = ph.compute_mesh(6, 6, 2, false).unwrap();
+        let ibz = ph.compute_ibz_mesh(6, 6, 2, false).unwrap();
+        assert_eq!(ibz.weights.iter().sum::<usize>(), 72);
+        assert!(ibz.qpoints.len() < full.qpoints.len());
+
+        // Weighted average of sum(omega^2) over IBZ must match full mesh to machine precision.
+        let full_sum: f64 = full
+            .frequencies
+            .iter()
+            .flat_map(|fs| fs.iter())
+            .map(|&f| f * f)
+            .sum();
+        let ibz_sum: f64 = ibz
+            .frequencies
+            .iter()
+            .zip(ibz.weights.iter())
+            .map(|(fs, &w)| (w as f64) * fs.iter().map(|&f| f * f).sum::<f64>())
+            .sum();
+        assert_abs_diff_eq!(ibz_sum, full_sum, epsilon = 1e-8);
+    }
+
+    #[test]
+    fn wang_3d_nac_splits_at_gamma_and_vanishes_at_commensurate_zone_boundary() {
+        let a = 5.64;
+        let cell = Cell::new(
+            Mat3::new(0.0, 0.5 * a, 0.5 * a, 0.5 * a, 0.0, 0.5 * a, 0.5 * a, 0.5 * a, 0.0),
+            [true, true, true],
+        );
+        let atoms = Atoms::from_symbols(
+            &["Na".into(), "Cl".into()],
+            vec![0.0, 0.0, 0.0, 0.5 * a, 0.5 * a, 0.5 * a],
+            cell,
+        )
+        .unwrap();
+        let mut params = Value::empty_map();
+        params
+            .insert(
+                "supercell".to_string(),
+                Value::List(vec![Value::Int(2), Value::Int(2), Value::Int(2)]),
+            )
+            .unwrap();
+        let mut ph = Phonons::new(atoms, params).unwrap();
+        let mut lj_params = Value::empty_map();
+        lj_params.insert("epsilon".to_string(), Value::Float(0.01)).unwrap();
+        lj_params.insert("sigma".to_string(), Value::Float(2.8)).unwrap();
+        lj_params.insert("cutoff".to_string(), Value::Float(7.5)).unwrap();
+        let calc: Arc<Mutex<dyn Calculator>> =
+            Arc::new(Mutex::new(LennardJonesCalculator::new(lj_params).unwrap()));
+        ph.run(Some(calc)).unwrap();
+
+        let gamma_no_nac = ph.frequencies(&Vec3::new(0.0, 0.0, 0.0)).unwrap();
+        let x_pt = Vec3::new(0.5, 0.0, 0.5);
+        let x_no_nac = ph.frequencies(&x_pt).unwrap();
+
+        let nac = crate::phonon::nac::NacParameters::new(
+            vec![Mat3::diagonal(1.08, 1.08, 1.08), Mat3::diagonal(-1.08, -1.08, -1.08)],
+            Mat3::diagonal(2.33, 2.33, 2.33),
+        );
+        ph.set_nac(Some(nac));
+
+        // Along a band path starting at Gamma, LO-TO splitting must activate at Gamma.
+        let path = vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.1, 0.0, 0.1), x_pt];
+        let bands = ph.band_structure(&path).unwrap();
+        assert!(
+            bands[0][5] > gamma_no_nac[5] + 0.5,
+            "expected LO-TO splitting at Gamma: with NAC {} vs without {}",
+            bands[0][5],
+            gamma_no_nac[5]
+        );
+        // At commensurate zone boundary X = (0.5, 0, 0.5) of a 2x2x2 supercell,
+        // the Wang 1/N_sc phase sum vanishes identically so NAC does not corrupt X.
+        for (a_f, b_f) in bands[2].iter().zip(x_no_nac.iter()) {
+            assert_abs_diff_eq!(*a_f, *b_f, epsilon = 1e-8);
+        }
+    }
 }

@@ -135,6 +135,7 @@ pub mod neb {
         energies: Vec<f64>,
         forces: Vec<f64>,
         evaluated: bool,
+        endpoints_evaluated: bool,
         climbing_active: bool,
     }
 
@@ -150,6 +151,7 @@ pub mod neb {
                 energies: vec![0.0; nimages],
                 forces: vec![0.0; 3 * natoms * nimages],
                 evaluated: false,
+                endpoints_evaluated: false,
                 climbing_active: false,
             })
         }
@@ -293,6 +295,12 @@ pub mod neb {
 
         pub fn image_mut(&mut self, index: usize) -> Result<&mut Atoms> {
             let count = self.images.len();
+            if index < count {
+                self.evaluated = false;
+                if index == 0 || index + 1 == count {
+                    self.endpoints_evaluated = false;
+                }
+            }
             self.images.get_mut(index).ok_or_else(|| {
                 FastAtomsError::neb(format!(
                     "neb: image {} is out of range for a band of {}",
@@ -367,11 +375,127 @@ pub mod neb {
             delta
         }
 
+        /// Evaluate one image with a single atomic `[Energy, Forces]` request
+        /// (preventing double DFT SCF calls from separate energy/force queries)
+        /// and apply any attached constraints to forces.
+        fn evaluate_single_image(atoms: &mut Atoms) -> Result<(f64, Vec<f64>)> {
+            let calc_arc = atoms
+                .calculator()
+                .ok_or_else(|| {
+                    FastAtomsError::neb(
+                        "neb: image has no calculator attached",
+                    )
+                })?
+                .clone();
+            let (energy, mut forces) = {
+                let mut guard = calc_arc
+                    .lock()
+                    .map_err(|_| FastAtomsError::runtime("calculator mutex poisoned"))?;
+                guard.calculate(
+                    atoms,
+                    &[
+                        crate::calculators::results::Property::Energy,
+                        crate::calculators::results::Property::Forces,
+                    ],
+                )?;
+                let res = guard.results();
+                let e = res.energy.ok_or_else(|| {
+                    FastAtomsError::neb("neb: calculator produced no potential energy")
+                })?;
+                (e, res.forces.clone())
+            };
+            atoms.adjust_forces(&mut forces)?;
+            Ok((energy, forces))
+        }
+
+        /// Evaluate all movable images (and endpoints if not yet cached) using
+        /// an explicit [`BatchCalculator`].
+        pub fn evaluate_images_with_batch(
+            &mut self,
+            batch: &mut dyn crate::calculators::batch::BatchCalculator,
+        ) -> Result<()> {
+            let stride = 3 * self.natoms;
+            let n = self.images.len();
+            let props = crate::calculators::batch::PropertySet::ENERGY_FORCES;
+
+            if !self.endpoints_evaluated {
+                let mut endpoints = vec![self.images[0].clone(), self.images[n - 1].clone()];
+                let res = batch.calculate_batch(&mut endpoints, props)?;
+                for (slot, (ep_idx, r)) in [(0usize, &res[0]), (n - 1, &res[1])].into_iter().enumerate() {
+                    self.energies[ep_idx] = r.energy.ok_or_else(|| {
+                        FastAtomsError::neb("neb: batch calculator produced no endpoint energy")
+                    })?;
+                    let mut f = r.forces.clone();
+                    endpoints[slot].adjust_forces(&mut f)?;
+                    self.forces[ep_idx * stride..(ep_idx + 1) * stride].copy_from_slice(&f);
+                }
+                self.endpoints_evaluated = true;
+            }
+
+            if n > 2 {
+                let results = batch.calculate_batch(&mut self.images[1..n - 1], props)?;
+                for (offset, r) in results.into_iter().enumerate() {
+                    let k = offset + 1;
+                    self.energies[k] = r.energy.ok_or_else(|| {
+                        FastAtomsError::neb("neb: batch calculator produced no image energy")
+                    })?;
+                    let mut f = r.forces;
+                    self.images[k].adjust_forces(&mut f)?;
+                    self.forces[k * stride..(k + 1) * stride].copy_from_slice(&f);
+                }
+            }
+            self.evaluated = true;
+            Ok(())
+        }
+
         fn evaluate_images(&mut self) -> Result<()> {
             let stride = 3 * self.natoms;
-            for (k, atoms) in self.images.iter_mut().enumerate() {
-                self.energies[k] = atoms.get_potential_energy(false)?;
-                let f = atoms.get_forces()?;
+            let n = self.images.len();
+
+            // Check if all movable images share a single cloneable calculator
+            // so we can run them in parallel via ParallelBatchCalculator.
+            let shared_calc = self.images[1].calculator().cloned();
+            let all_share_same = shared_calc.as_ref().is_some_and(|c0| {
+                self.images[1..n - 1].iter().all(|img| {
+                    img.calculator()
+                        .is_some_and(|ci| std::sync::Arc::ptr_eq(c0, ci))
+                })
+            });
+
+            if !self.endpoints_evaluated {
+                for ep in [0usize, n - 1] {
+                    let (e, f) = Self::evaluate_single_image(&mut self.images[ep])?;
+                    self.energies[ep] = e;
+                    self.forces[ep * stride..(ep + 1) * stride].copy_from_slice(&f);
+                }
+                self.endpoints_evaluated = true;
+            }
+
+            if all_share_same && n > 3 {
+                if let Some(calc) = shared_calc {
+                    use crate::calculators::batch::BatchCalculator;
+                    let mut batch = crate::calculators::batch::ParallelBatchCalculator::new(calc);
+                    let results = batch.calculate_batch(
+                        &mut self.images[1..n - 1],
+                        crate::calculators::batch::PropertySet::ENERGY_FORCES,
+                    )?;
+                    for (offset, r) in results.into_iter().enumerate() {
+                        let k = offset + 1;
+                        self.energies[k] = r.energy.ok_or_else(|| {
+                            FastAtomsError::neb("neb: calculator produced no potential energy")
+                        })?;
+                        let mut f = r.forces;
+                        self.images[k].adjust_forces(&mut f)?;
+                        self.forces[k * stride..(k + 1) * stride].copy_from_slice(&f);
+                    }
+                    self.evaluated = true;
+                    return Ok(());
+                }
+            }
+
+            for k in 1..(n - 1) {
+                let (e, f) = Self::evaluate_single_image(&mut self.images[k])?;
+                self.energies[k] = e;
                 self.forces[k * stride..(k + 1) * stride].copy_from_slice(&f);
             }
             self.evaluated = true;
@@ -402,13 +526,20 @@ pub mod neb {
                 let down = (previous - current).abs();
                 let larger = up.max(down);
                 let smaller = up.min(down);
-                let (a, b) = if next > previous {
-                    (larger, smaller)
+                if larger == 0.0 {
+                    // Flat energy plateau (V_{i-1} == V_i == V_{i+1}): fall back to bisect tangent.
+                    for k in 0..tau.len() {
+                        tau[k] = forward[k] + backward[k];
+                    }
                 } else {
-                    (smaller, larger)
-                };
-                for k in 0..tau.len() {
-                    tau[k] = a * forward[k] + b * backward[k];
+                    let (a, b) = if next > previous {
+                        (larger, smaller)
+                    } else {
+                        (smaller, larger)
+                    };
+                    for k in 0..tau.len() {
+                        tau[k] = a * forward[k] + b * backward[k];
+                    }
                 }
             }
 
@@ -1188,12 +1319,19 @@ pub mod autoneb {
 
             relax(self, &mut result, self.parameters.coarse_fmax, false)?;
 
-            while self.band.size() < self.parameters.max_images {
+            let max_cycles = (self.parameters.max_images.saturating_mul(4)).max(8);
+            let mut cycles = 0usize;
+            while self.band.size() < self.parameters.max_images && cycles < max_cycles {
+                cycles += 1;
+                let before = self.band.size();
                 if self.parameters.prune {
                     let _ = self.prune_image()?;
                 }
                 let _ = self.insert_image()?;
                 relax(self, &mut result, self.parameters.coarse_fmax, false)?;
+                if self.band.size() <= before && cycles >= 2 * self.parameters.max_images {
+                    break;
+                }
             }
 
             if self.parameters.redistribute {

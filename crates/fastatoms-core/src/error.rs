@@ -1,26 +1,46 @@
-use std::fmt;
+use thiserror::Error;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum FastAtomsError {
+    #[error("{0}")]
     InputError(String),
+    #[error("{0}")]
     CalculatorError(String),
+    #[error("{0}")]
     PropertyNotImplementedError(String),
+    #[error("{0}")]
     MLIPError(String),
+    #[error("{0}")]
     ForcefieldError(String),
+    #[error("{0}")]
     ExtxyzError(String),
+    #[error("{0}")]
     OptimizerError(String),
+    #[error("{0}")]
     DynamicsError(String),
+    #[error("{0}")]
     PhononError(String),
+    #[error("{0}")]
     NEBError(String),
+    #[error("{0}")]
     ConstraintError(String),
+    #[error("{0}")]
     BuildError(String),
+    #[error("{0}")]
     SymmetryError(String),
+    #[error("{0}")]
     AnalysisError(String),
+    #[error("{0}")]
     ElectronicError(String),
+    #[error("{0}")]
     AdsorptionError(String),
+    #[error("{0}")]
     GlobalOptimizationError(String),
+    #[error("{0}")]
     InvalidArgument(String),
+    #[error("{0}")]
     OutOfRange(String),
+    #[error("{0}")]
     Runtime(String),
 }
 
@@ -132,14 +152,6 @@ impl FastAtomsError {
         }
     }
 }
-
-impl fmt::Display for FastAtomsError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.message())
-    }
-}
-
-impl std::error::Error for FastAtomsError {}
 
 impl From<std::io::Error> for FastAtomsError {
     fn from(err: std::io::Error) -> Self {

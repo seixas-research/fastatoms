@@ -27,6 +27,40 @@ impl Default for NeighborListOptions {
     }
 }
 
+impl NeighborListOptions {
+    pub fn new(cutoff: f64) -> Self {
+        Self {
+            cutoff,
+            ..Self::default()
+        }
+    }
+
+    pub fn half(mut self) -> Self {
+        self.full = false;
+        self
+    }
+
+    pub fn full(mut self) -> Self {
+        self.full = true;
+        self
+    }
+
+    pub fn self_interaction(mut self, enabled: bool) -> Self {
+        self.self_interaction = enabled;
+        self
+    }
+
+    pub fn without_vectors(mut self) -> Self {
+        self.store_vectors = false;
+        self
+    }
+
+    pub fn without_distances(mut self) -> Self {
+        self.store_distances = false;
+        self
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct NeighborList {
     pub i: Vec<i32>,
@@ -67,8 +101,10 @@ impl NeighborList {
     pub fn coordination_numbers(&self) -> Vec<i32> {
         let mut counts: Vec<i32> = (0..self.natoms()).map(|a| self.count(a) as i32).collect();
         if !self.full {
-            for &partner in &self.j {
-                counts[partner as usize] += 1;
+            for p in 0..self.size() {
+                if self.i[p] != self.j[p] {
+                    counts[self.j[p] as usize] += 1;
+                }
             }
         }
         counts
@@ -303,12 +339,21 @@ pub fn build_neighbor_list(atoms: &Atoms, options: &NeighborListOptions) -> Resu
         .map(|tid| {
             let begin = natoms.min(tid * chunk);
             let end = natoms.min(begin + chunk);
+            let est = (end - begin) * 16;
             let mut buf = ChunkBuffer {
-                i: Vec::with_capacity((end - begin) * 16),
-                j: Vec::with_capacity((end - begin) * 16),
-                shifts: Vec::with_capacity((end - begin) * 48),
-                vectors: Vec::new(),
-                distances: Vec::new(),
+                i: Vec::with_capacity(est),
+                j: Vec::with_capacity(est),
+                shifts: Vec::with_capacity(est * 3),
+                vectors: if store_vectors {
+                    Vec::with_capacity(est * 3)
+                } else {
+                    Vec::new()
+                },
+                distances: if store_distances {
+                    Vec::with_capacity(est)
+                } else {
+                    Vec::new()
+                },
             };
 
             for i in begin..end {
@@ -432,4 +477,348 @@ pub fn build_neighbor_list(atoms: &Atoms, options: &NeighborListOptions) -> Resu
     }
 
     Ok(result)
+}
+
+/// Structure-of-Arrays (SoA) coordinate layout for SIMD-friendly kernels.
+#[derive(Clone, Debug, Default)]
+pub struct PositionSoA {
+    pub x: Vec<f64>,
+    pub y: Vec<f64>,
+    pub z: Vec<f64>,
+}
+
+impl PositionSoA {
+    pub fn len(&self) -> usize {
+        self.x.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.x.is_empty()
+    }
+
+    /// Populate (or overwrite in place, reusing allocations) from interleaved
+    /// AoS `[x0, y0, z0, x1, y1, z1, ...]` coordinates.
+    pub fn load_from_aos(&mut self, aos: &[f64]) {
+        let n = aos.len() / 3;
+        self.x.clear();
+        self.y.clear();
+        self.z.clear();
+        self.x.reserve(n);
+        self.y.reserve(n);
+        self.z.reserve(n);
+        for i in 0..n {
+            self.x.push(aos[3 * i]);
+            self.y.push(aos[3 * i + 1]);
+            self.z.push(aos[3 * i + 2]);
+        }
+    }
+
+    pub fn from_aos(aos: &[f64]) -> Self {
+        let mut out = Self::default();
+        out.load_from_aos(aos);
+        out
+    }
+}
+
+/// Verlet / skin-list cache wrapping [`build_neighbor_list`].
+///
+/// Builds a neighbor list with cutoff `rc + skin` and reuses it across steps
+/// until any atom moves more than `0.5 * skin` from its reference position, or
+/// until the atom count, cell matrix, PBC flags, cutoff, or `full` flag change.
+#[derive(Clone, Debug, Default)]
+pub struct NeighborListCache {
+    list: NeighborList,
+    ref_positions: Vec<f64>,
+    ref_cell: Mat3,
+    ref_pbc: [bool; 3],
+    base_cutoff: f64,
+    skin: f64,
+    full: bool,
+    self_interaction: bool,
+    store_vectors: bool,
+    store_distances: bool,
+    valid: bool,
+    rebuilds: usize,
+}
+
+impl NeighborListCache {
+    pub fn new(skin: f64) -> Self {
+        Self {
+            skin: skin.max(0.0),
+            ..Self::default()
+        }
+    }
+
+    pub fn invalidate(&mut self) {
+        self.valid = false;
+    }
+
+    pub fn rebuild_count(&self) -> usize {
+        self.rebuilds
+    }
+
+    pub fn skin(&self) -> f64 {
+        self.skin
+    }
+
+    pub fn set_skin(&mut self, skin: f64) {
+        let clamped = skin.max(0.0);
+        if (clamped - self.skin).abs() > 0.0 {
+            self.skin = clamped;
+            self.valid = false;
+        }
+    }
+
+    fn needs_rebuild(&self, atoms: &Atoms, options: &NeighborListOptions) -> bool {
+        if !self.valid || self.skin <= 0.0 || !options.per_atom_cutoffs.is_empty() {
+            return true;
+        }
+        let natoms = atoms.size();
+        if self.ref_positions.len() != 3 * natoms
+            || self.ref_cell != *atoms.cell().matrix()
+            || self.ref_pbc != atoms.pbc()
+            || (self.base_cutoff - options.cutoff).abs() > 1e-15
+            || self.full != options.full
+            || self.self_interaction != options.self_interaction
+            || (options.store_vectors && !self.store_vectors)
+            || (options.store_distances && !self.store_distances)
+        {
+            return true;
+        }
+        let half_skin = 0.5 * self.skin;
+        let max_disp2 = half_skin * half_skin;
+        let pos = atoms.positions();
+        let cell = atoms.cell();
+        let use_mic = cell.any_pbc() && cell.is_invertible();
+        for i in 0..natoms {
+            let raw = Vec3::new(
+                pos[3 * i] - self.ref_positions[3 * i],
+                pos[3 * i + 1] - self.ref_positions[3 * i + 1],
+                pos[3 * i + 2] - self.ref_positions[3 * i + 2],
+            );
+            let d = if use_mic { cell.minimum_image(raw) } else { raw };
+            if d.norm2() > max_disp2 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn refresh_pair_geometry(&mut self, atoms: &Atoms, want_vectors: bool, want_distances: bool) {
+        if !want_vectors && !want_distances {
+            return;
+        }
+        let npairs = self.list.size();
+        let pos = atoms.positions();
+        let m = atoms.cell().matrix();
+        if want_vectors {
+            self.list.vectors.resize(3 * npairs, 0.0);
+        }
+        if want_distances {
+            self.list.distances.resize(npairs, 0.0);
+        }
+        for p in 0..npairs {
+            let a = self.list.i[p] as usize;
+            let b = self.list.j[p] as usize;
+            let s0 = self.list.shifts[3 * p] as f64;
+            let s1 = self.list.shifts[3 * p + 1] as f64;
+            let s2 = self.list.shifts[3 * p + 2] as f64;
+            let sx = s0 * m.m[0] + s1 * m.m[3] + s2 * m.m[6];
+            let sy = s0 * m.m[1] + s1 * m.m[4] + s2 * m.m[7];
+            let sz = s0 * m.m[2] + s1 * m.m[5] + s2 * m.m[8];
+            let dx = pos[3 * b] + sx - pos[3 * a];
+            let dy = pos[3 * b + 1] + sy - pos[3 * a + 1];
+            let dz = pos[3 * b + 2] + sz - pos[3 * a + 2];
+            if want_vectors {
+                self.list.vectors[3 * p] = dx;
+                self.list.vectors[3 * p + 1] = dy;
+                self.list.vectors[3 * p + 2] = dz;
+            }
+            if want_distances {
+                self.list.distances[p] = (dx * dx + dy * dy + dz * dz).sqrt();
+            }
+        }
+    }
+
+    /// Return the cached (or freshly rebuilt) neighbor list covering at least
+    /// `options.cutoff + skin`, together with a flag indicating whether a
+    /// rebuild occurred.
+    pub fn get_or_update(
+        &mut self,
+        atoms: &Atoms,
+        options: &NeighborListOptions,
+    ) -> Result<(&NeighborList, bool)> {
+        if !self.needs_rebuild(atoms, options) {
+            self.refresh_pair_geometry(atoms, options.store_vectors, options.store_distances);
+            return Ok((&self.list, false));
+        }
+
+        let mut build_opts = options.clone();
+        if self.skin > 0.0 && build_opts.per_atom_cutoffs.is_empty() {
+            build_opts.cutoff += self.skin;
+        }
+        self.list = build_neighbor_list(atoms, &build_opts)?;
+        self.ref_positions.clear();
+        self.ref_positions.extend_from_slice(atoms.positions());
+        self.ref_cell = *atoms.cell().matrix();
+        self.ref_pbc = atoms.pbc();
+        self.base_cutoff = options.cutoff;
+        self.full = options.full;
+        self.self_interaction = options.self_interaction;
+        self.store_vectors = options.store_vectors;
+        self.store_distances = options.store_distances;
+        self.valid = true;
+        self.rebuilds += 1;
+        Ok((&self.list, true))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::calculators::{Calculator, LennardJonesCalculator, Property};
+    use crate::core::cell::Cell;
+    use crate::io::parameters::Value;
+    use approx::assert_abs_diff_eq;
+
+    #[test]
+    fn position_soa_reuses_allocation() {
+        let mut soa = PositionSoA::from_aos(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        assert_eq!(soa.len(), 2);
+        assert_eq!(soa.x, vec![1.0, 4.0]);
+        assert_eq!(soa.y, vec![2.0, 5.0]);
+        assert_eq!(soa.z, vec![3.0, 6.0]);
+        let cap = soa.x.capacity();
+        soa.load_from_aos(&[7.0, 8.0, 9.0, 10.0, 11.0, 12.0]);
+        assert_eq!(soa.x.capacity(), cap);
+        assert_eq!(soa.z, vec![9.0, 12.0]);
+    }
+
+    #[test]
+    fn neighbor_list_cache_reuses_and_invalidates() {
+        let ar = Atoms::from_symbols(&["Ar".into()], vec![0.0, 0.0, 0.0], Cell::cubic(5.3))
+            .unwrap();
+        let mut atoms = ar.repeat(3, 3, 3).unwrap();
+        let opts = NeighborListOptions {
+            cutoff: 6.0,
+            full: false,
+            store_vectors: false,
+            store_distances: false,
+            ..Default::default()
+        };
+
+        let mut cache = NeighborListCache::new(1.0);
+        let (_, rebuilt1) = cache.get_or_update(&atoms, &opts).unwrap();
+        assert!(rebuilt1);
+        assert_eq!(cache.rebuild_count(), 1);
+
+        // Small displacement (< 0.5 * skin = 0.5 A) must reuse the cached list.
+        let mut p = atoms.position(0);
+        p.x += 0.2;
+        atoms.set_position(0, p);
+        let (_, rebuilt2) = cache.get_or_update(&atoms, &opts).unwrap();
+        assert!(!rebuilt2);
+        assert_eq!(cache.rebuild_count(), 1);
+
+        // Large displacement (> 0.5 * skin = 0.5 A) must trigger a rebuild.
+        p.x += 0.4;
+        atoms.set_position(0, p);
+        let (_, rebuilt3) = cache.get_or_update(&atoms, &opts).unwrap();
+        assert!(rebuilt3);
+        assert_eq!(cache.rebuild_count(), 2);
+
+        // Cell change must trigger a rebuild.
+        let mut bigger = *atoms.cell();
+        bigger.set_matrix(Mat3::diagonal(16.2, 16.2, 16.2));
+        atoms.set_cell(bigger, false).unwrap();
+        let (_, rebuilt4) = cache.get_or_update(&atoms, &opts).unwrap();
+        assert!(rebuilt4);
+        assert_eq!(cache.rebuild_count(), 3);
+    }
+
+    #[test]
+    fn lennard_jones_skin_matches_exact_rebuild() {
+        let ar = Atoms::from_symbols(&["Ar".into()], vec![0.0, 0.0, 0.0], Cell::cubic(5.3))
+            .unwrap();
+        let mut atoms = ar.repeat(3, 3, 3).unwrap();
+
+        let mut params_cached = Value::empty_map();
+        params_cached.insert("cutoff".to_string(), Value::Float(8.0)).unwrap();
+        params_cached.insert("skin".to_string(), Value::Float(1.0)).unwrap();
+        let mut lj_cached = LennardJonesCalculator::new(params_cached).unwrap();
+
+        let mut params_exact = Value::empty_map();
+        params_exact.insert("cutoff".to_string(), Value::Float(8.0)).unwrap();
+        params_exact.insert("skin".to_string(), Value::Float(0.0)).unwrap();
+        let mut lj_exact = LennardJonesCalculator::new(params_exact).unwrap();
+
+        // Step 1: initial build.
+        lj_cached.compute(&atoms, &[Property::Energy, Property::Forces, Property::Stress]).unwrap();
+        lj_exact.compute(&atoms, &[Property::Energy, Property::Forces, Property::Stress]).unwrap();
+        assert_eq!(lj_cached.neighbor_list_rebuilds(), 1);
+        assert_abs_diff_eq!(
+            lj_cached.results().energy.unwrap(),
+            lj_exact.results().energy.unwrap(),
+            epsilon = 1e-12
+        );
+
+        // Step 2: move an atom within half-skin; cached list is reused and results match exactly.
+        let mut p = atoms.position(0);
+        p.x += 0.25;
+        p.y -= 0.15;
+        atoms.set_position(0, p);
+        lj_cached.compute(&atoms, &[Property::Energy, Property::Forces, Property::Stress]).unwrap();
+        lj_exact.compute(&atoms, &[Property::Energy, Property::Forces, Property::Stress]).unwrap();
+        assert_eq!(lj_cached.neighbor_list_rebuilds(), 1);
+        assert_abs_diff_eq!(
+            lj_cached.results().energy.unwrap(),
+            lj_exact.results().energy.unwrap(),
+            epsilon = 1e-12
+        );
+        for (a, b) in lj_cached.results().forces.iter().zip(lj_exact.results().forces.iter()) {
+            assert_abs_diff_eq!(*a, *b, epsilon = 1e-12);
+        }
+        for (a, b) in lj_cached.results().stress.unwrap().iter().zip(lj_exact.results().stress.unwrap().iter()) {
+            assert_abs_diff_eq!(*a, *b, epsilon = 1e-12);
+        }
+    }
+
+    #[test]
+    fn neighbor_list_cache_refreshes_vectors_and_respects_options() {
+        let mut atoms = Atoms::from_symbols(
+            &["Ar".into(), "Ar".into()],
+            vec![0.0, 0.0, 0.0, 3.5, 0.0, 0.0],
+            Cell::cubic(12.0),
+        )
+        .unwrap();
+        let mut cache = NeighborListCache::new(1.0);
+        let opts = NeighborListOptions {
+            cutoff: 4.5,
+            full: false,
+            self_interaction: false,
+            store_vectors: true,
+            store_distances: true,
+            ..Default::default()
+        };
+        let (nl1, rebuilt1) = cache.get_or_update(&atoms, &opts).unwrap();
+        assert!(rebuilt1);
+        assert_abs_diff_eq!(nl1.distances[0], 3.5, epsilon = 1e-12);
+
+        // Move within half-skin: cache hit must refresh stored vectors and distances!
+        atoms.set_position(1, Vec3::new(3.7, 0.0, 0.0));
+        let (nl2, rebuilt2) = cache.get_or_update(&atoms, &opts).unwrap();
+        assert!(!rebuilt2);
+        assert_abs_diff_eq!(nl2.distances[0], 3.7, epsilon = 1e-12);
+        assert_abs_diff_eq!(nl2.vectors[0], 3.7, epsilon = 1e-12);
+
+        // Changing self_interaction must trigger a rebuild, and coordination_numbers
+        // must not double-count self pairs.
+        let opts_self = NeighborListOptions {
+            self_interaction: true,
+            ..opts
+        };
+        let (nl3, rebuilt3) = cache.get_or_update(&atoms, &opts_self).unwrap();
+        assert!(rebuilt3);
+        assert_eq!(nl3.coordination_numbers(), vec![2, 2]);
+    }
 }

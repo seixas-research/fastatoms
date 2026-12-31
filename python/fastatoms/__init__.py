@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""FastAtoms - a high-performance C++ core for atomistic simulations.
+"""FastAtoms - a high-performance Rust core for atomistic simulations.
 
 The compiled core lives in :mod:`fastatoms._core`; this package re-exports it
 and adds the conveniences that are easier to express in Python.
@@ -184,6 +184,8 @@ from ._core import (
     Barostat,
     BerendsenBarostat,
     BerendsenThermostat,
+    BiasCalculator,
+    CollectiveVariable,
     ConjugateGradient,
     ConstraintReport,
     Constraint,
@@ -200,6 +202,8 @@ from ._core import (
     Euler,
     Ewald,
     EwaldEnergy,
+    ExtxyzReader,
+    ExtxyzWriter,
     FileIOCalculator,
     FixAtoms,
     FixLine,
@@ -217,13 +221,16 @@ from ._core import (
     MLIPGraph,
     MLIPModelInfo,
     MatterSim,
+    MetadynamicsBias,
     InputDeck,
     InputError,
     Molecule,
     MolecularDynamicsParameters,
     NEB,
     NEBError,
+    NacParameters,
     NeighborList,
+    NeighborListCache,
     NequIP,
     Nose,
     NoseHoover,
@@ -235,6 +242,7 @@ from ._core import (
     OutputParameters,
     ParrinelloRahman,
     PhononError,
+    PhononMesh,
     PhononModes,
     PhononParameters,
     Phonons,
@@ -245,6 +253,7 @@ from ._core import (
     SIESTA,
     SimulationParameters,
     SinglePointCalculator,
+    SlurmConfig,
     SteepestDescent,
     StopReason,
     SupercellMap,
@@ -254,6 +263,7 @@ from ._core import (
     Topology,
     Thermostat,
     TrajectoryWriter,
+    UmbrellaBias,
     VASP,
     VelocityVerlet,
     WaterModel,
@@ -262,10 +272,12 @@ from ._core import (
     atoms_from_dict,
     barostat_names,
     closest_approach,
+    compute_qha,
     conda_python,
     covalent_radius,
     detect_molecules,
     find_symmetry,
+    fit_eos,
     instantaneous_pressure,
     integrator_names,
     kinetic_stress,
@@ -287,6 +299,7 @@ from ._core import (
     make_thermostat,
     matrix_to_voigt,
     maxwell_boltzmann,
+    mode_gruneisen,
     momentum_degrees_of_freedom,
     natural_cutoffs,
     neighbor_list,
@@ -302,6 +315,8 @@ from ._core import (
     read_atoms,
     read_extxyz,
     read_extxyz_frames,
+    read_force_constants,
+    read_force_constants_binary,
     read_frames,
     read_input,
     read_input_string,
@@ -327,8 +342,10 @@ from ._core import (
     write_yaml,
     total_stress,
     units,
+    validate_workflow_yaml,
     vasp_species_layout,
     voigt_to_matrix,
+    wham_1d,
     write,
 )
 
@@ -350,6 +367,23 @@ __all__ = [
     "Barostat",
     "BerendsenBarostat",
     "BerendsenThermostat",
+    "BiasCalculator",
+    "CollectiveVariable",
+    "ExtxyzReader",
+    "ExtxyzWriter",
+    "MetadynamicsBias",
+    "NacParameters",
+    "NeighborListCache",
+    "PhononMesh",
+    "SlurmConfig",
+    "UmbrellaBias",
+    "compute_qha",
+    "fit_eos",
+    "mode_gruneisen",
+    "read_force_constants",
+    "read_force_constants_binary",
+    "validate_workflow_yaml",
+    "wham_1d",
     "MAX_ATOMIC_NUMBER",
     "SD",
     "Atom",
@@ -542,8 +576,24 @@ def to_ase(atoms: Atoms) -> Any:
     if atoms.get_tags().any():
         converted.set_tags(atoms.get_tags())
     for name in atoms.array_names():
-        converted.set_array(name, atoms.get_array(name))
+        if name == "initial_magmoms":
+            converted.set_initial_magnetic_moments(atoms.get_array(name))
+        else:
+            converted.set_array(name, atoms.get_array(name))
+    info = atoms.info.to_dict() if hasattr(atoms.info, "to_dict") else dict(atoms.info)
+    converted.info.update(info)
     return converted
+
+
+_ASE_RESERVED_ARRAYS = frozenset({
+    "numbers",
+    "positions",
+    "masses",
+    "momenta",
+    "initial_charges",
+    "initial_magmoms",
+    "tags",
+})
 
 
 def from_ase(atoms: Any) -> Atoms:
@@ -565,4 +615,21 @@ def from_ase(atoms: Any) -> Atoms:
     tags = atoms.get_tags()
     if tags is not None and tags.any():
         converted.set_tags([int(t) for t in tags])
+    magmoms = atoms.get_initial_magnetic_moments()
+    if magmoms is not None and magmoms.any():
+        import numpy as np
+
+        converted.set_array("initial_magmoms", np.asarray(magmoms, dtype=float))
+    for name, array in getattr(atoms, "arrays", {}).items():
+        if name in _ASE_RESERVED_ARRAYS:
+            continue
+        arr = array
+        if hasattr(arr, "astype"):
+            import numpy as np
+
+            arr = np.asarray(arr, dtype=float)
+            if arr.ndim == 1 or arr.ndim == 2:
+                converted.set_array(name, arr)
+    for key, value in getattr(atoms, "info", {}).items():
+        converted.info[key] = value
     return converted

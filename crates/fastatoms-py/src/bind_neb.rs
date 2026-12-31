@@ -606,14 +606,44 @@ impl PyAutoNEB {
         })
     }
 
-    fn insert_image(&self) -> PyResult<usize> {
-        self.lock()?.insert_image().map_err(to_py_err)
+    fn insert_image(&self, py: Python<'_>) -> PyResult<usize> {
+        let arc = self.inner.clone();
+        let res = py.detach(move || {
+            let mut guard = arc
+                .lock()
+                .map_err(|_| fastatoms_core::error::FastAtomsError::runtime("autoneb mutex poisoned"))?;
+            guard.insert_image()
+        });
+        if let Some(err) = take_stashed_py_err() {
+            return Err(err);
+        }
+        res.map_err(to_py_err)
     }
-    fn prune_image(&self) -> PyResult<usize> {
-        self.lock()?.prune_image().map_err(to_py_err)
+    fn prune_image(&self, py: Python<'_>) -> PyResult<usize> {
+        let arc = self.inner.clone();
+        let res = py.detach(move || {
+            let mut guard = arc
+                .lock()
+                .map_err(|_| fastatoms_core::error::FastAtomsError::runtime("autoneb mutex poisoned"))?;
+            guard.prune_image()
+        });
+        if let Some(err) = take_stashed_py_err() {
+            return Err(err);
+        }
+        res.map_err(to_py_err)
     }
-    fn redistribute(&self) -> PyResult<()> {
-        self.lock()?.redistribute().map_err(to_py_err)
+    fn redistribute(&self, py: Python<'_>) -> PyResult<()> {
+        let arc = self.inner.clone();
+        let res = py.detach(move || {
+            let mut guard = arc
+                .lock()
+                .map_err(|_| fastatoms_core::error::FastAtomsError::runtime("autoneb mutex poisoned"))?;
+            guard.redistribute()
+        });
+        if let Some(err) = take_stashed_py_err() {
+            return Err(err);
+        }
+        res.map_err(to_py_err)
     }
 
     fn __repr__(&self) -> PyResult<String> {

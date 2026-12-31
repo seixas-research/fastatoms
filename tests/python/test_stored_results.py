@@ -95,8 +95,7 @@ def test_a_structure_with_nothing_to_attach_gets_nothing():
 # --------------------------------------------------------------------------
 
 @pytest.mark.parametrize(
-    "name", ["protein.pdb", "run.traj", "atoms.json", "density.cube", "cell.xsf",
-             "system.lmp", "box.gro", "CHGCAR"],
+    "name", ["run.traj", "atoms.json", "density.cube", "box.gro", "CHGCAR"],
 )
 def test_an_unsupported_format_is_refused_not_silently_mislabelled(tmp_path, name):
     atoms = fa.build.fcc("Cu", 3.61, cubic=True)
@@ -112,7 +111,10 @@ def test_an_unclaimed_name_still_gets_extended_xyz(tmp_path, name):
     assert len(fa.read(str(tmp_path / name))) == len(atoms)
 
 
-@pytest.mark.parametrize("name", ["structure.cif", "POSCAR", "CONTCAR", "cell.vasp"])
+@pytest.mark.parametrize(
+    "name",
+    ["structure.cif", "POSCAR", "CONTCAR", "cell.vasp", "protein.pdb", "cell.xsf", "system.lmp"],
+)
 def test_a_supported_format_is_written_as_itself(tmp_path, name):
     # These were refused while nothing here could write them; now that they
     # can be, refusing would be the bug.

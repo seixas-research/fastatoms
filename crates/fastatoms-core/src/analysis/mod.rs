@@ -811,6 +811,9 @@ pub mod surface_tension {
     }
 }
 
+pub mod diffraction;
+
+pub use diffraction::*;
 pub use rdf::*;
 pub use stress::*;
 pub use structure_factor::*;

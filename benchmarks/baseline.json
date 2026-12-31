@@ -1,0 +1,7 @@
+{
+  "supercell_4x4x4_ms": 0.0124,
+  "symmetry_ar_ms": 0.0076,
+  "lj_single_point_ms": 0.0006,
+  "phonon_mesh_6x6x6_ms": 0.0842,
+  "phonon_velocity_matrix_ms": 0.0023
+}

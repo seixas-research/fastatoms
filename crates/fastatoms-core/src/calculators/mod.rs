@@ -1,3 +1,6 @@
+pub mod batch;
+pub mod bias;
+pub mod execution;
 pub mod mlip;
 pub mod quantum_espresso;
 pub mod registry;
@@ -194,6 +197,15 @@ pub mod calculator {
 
         fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
             None
+        }
+
+        /// Spawn an isolated clone of this calculator (optionally rooted at `subdir`
+        /// for file-based DFT codes) to enable lock-free parallel batch evaluation.
+        fn clone_for_directory(
+            &self,
+            _subdir: Option<&std::path::Path>,
+        ) -> Result<Option<Box<dyn Calculator>>> {
+            Ok(None)
         }
 
         fn to_string(&self) -> String {
@@ -755,14 +767,106 @@ pub mod file_io_calculator {
             self.parse_output(&source)
         }
 
+        fn prepare_parse(&mut self, _atoms: &Atoms) -> Result<()> {
+            Ok(())
+        }
+
         fn compute_file_io(&mut self, atoms: &Atoms, properties: &[Property]) -> Result<()> {
+            use crate::calculators::execution::{
+                calculation_fingerprint, CacheMetadata, ExecutionMode, SlurmConfig,
+            };
+
             if atoms.empty() {
                 return Err(self.fail("cannot run a calculation on an empty structure"));
             }
             let target = self.prepare_directory(Path::new(""))?;
+
+            let use_cache = self.parameter("use_cache").value_or_bool(false)?;
+            let fingerprint = calculation_fingerprint(atoms, self.name(), self.parameters(), properties);
+            if use_cache {
+                if let Ok(Some(meta)) = CacheMetadata::load(&target) {
+                    if meta.matches(self.name(), &fingerprint, true) {
+                        self.prepare_parse(atoms)?;
+                        if self.parse_output(&target).is_ok() {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+
             self.write_input(&target, atoms, properties)?;
-            self.run_engine(&target)?;
-            self.parse_output(&target)
+
+            let mode_str = self
+                .parameter("execution")
+                .value_or_str("local")
+                .unwrap_or_else(|_| "local".to_string());
+            let mode = match mode_str.to_ascii_lowercase().as_str() {
+                "dry_run" | "dry-run" | "dryrun" => ExecutionMode::DryRun,
+                "slurm" => ExecutionMode::Slurm,
+                _ => ExecutionMode::Local,
+            };
+
+            match mode {
+                ExecutionMode::DryRun => {
+                    let meta = CacheMetadata::new(self.name(), fingerprint, atoms.size(), false, properties);
+                    let _ = meta.save(&target);
+                    return Err(self.fail(&format!(
+                        "dry_run: input files written to '{}' (engine not executed)",
+                        target.display()
+                    )));
+                }
+                ExecutionMode::Slurm => {
+                    let cfg = SlurmConfig {
+                        job_name: self
+                            .parameter("job_name")
+                            .value_or_str(&format!("fa-{}", self.name()))
+                            .unwrap_or_else(|_| format!("fa-{}", self.name())),
+                        ..SlurmConfig::default()
+                    };
+                    let script_path = target.join("submit.sh");
+                    let script = cfg.render_script(&self.command(), self.name());
+                    std::fs::write(&script_path, script).map_err(|e| {
+                        self.fail(&format!(
+                            "cannot write Slurm script '{}': {}",
+                            script_path.display(),
+                            e
+                        ))
+                    })?;
+                    let meta = CacheMetadata::new(self.name(), fingerprint, atoms.size(), false, properties);
+                    let _ = meta.save(&target);
+                    return Err(self.fail(&format!(
+                        "slurm: input files and submit script written to '{}'",
+                        script_path.display()
+                    )));
+                }
+                ExecutionMode::Local => {
+                    self.run_engine(&target)?;
+                    self.parse_output(&target)?;
+                    let converged = self
+                        .state()
+                        .results
+                        .extra
+                        .find("converged")
+                        .and_then(|v| v.as_bool().ok())
+                        .or_else(|| {
+                            self.state()
+                                .results
+                                .extra
+                                .find("job_completed")
+                                .and_then(|v| v.as_bool().ok())
+                        })
+                        .unwrap_or(true);
+                    let meta = CacheMetadata::new(
+                        self.name(),
+                        fingerprint,
+                        atoms.size(),
+                        converged,
+                        properties,
+                    );
+                    let _ = meta.save(&target);
+                    Ok(())
+                }
+            }
         }
 
         fn file_io_to_string(&self) -> String {
@@ -780,7 +884,7 @@ pub mod lennard_jones {
     use crate::calculators::calculator::{Calculator, CalculatorState};
     use crate::calculators::results::{matrix_to_voigt, Property};
     use crate::core::atoms::Atoms;
-    use crate::core::neighbor_list::{build_neighbor_list, NeighborListOptions};
+    use crate::core::neighbor_list::{NeighborListCache, NeighborListOptions, PositionSoA};
     use crate::core::vec3::{Mat3, Vec3};
     use crate::error::Result;
     use crate::io::parameters::Value;
@@ -788,13 +892,21 @@ pub mod lennard_jones {
     #[derive(Clone, Debug)]
     pub struct LennardJonesCalculator {
         state: CalculatorState,
+        nl_cache: NeighborListCache,
+        soa: PositionSoA,
     }
 
     impl LennardJonesCalculator {
         pub fn new(parameters: Value) -> Result<Self> {
             Ok(Self {
                 state: CalculatorState::new(parameters)?,
+                nl_cache: NeighborListCache::new(0.5),
+                soa: PositionSoA::default(),
             })
+        }
+
+        pub fn neighbor_list_rebuilds(&self) -> usize {
+            self.nl_cache.rebuild_count()
         }
 
         pub fn to_string_repr(&self) -> String {
@@ -850,14 +962,27 @@ pub mod lennard_jones {
             Some(self)
         }
 
+        fn clone_for_directory(
+            &self,
+            _subdir: Option<&std::path::Path>,
+        ) -> Result<Option<Box<dyn Calculator>>> {
+            let mut copy = LennardJonesCalculator::new(self.parameters().clone())?;
+            copy.nl_cache.set_skin(self.nl_cache.skin());
+            Ok(Some(Box::new(copy)))
+        }
+
         fn compute(&mut self, atoms: &Atoms, _properties: &[Property]) -> Result<()> {
             let epsilon = self.parameter("epsilon").value_or_f64(0.0103)?;
             let sigma = self.parameter("sigma").value_or_f64(3.40)?;
             let cutoff = self.parameter("cutoff").value_or_f64(3.0 * sigma)?;
             let shift = self.parameter("shift").value_or_bool(true)?;
+            let skin = self.parameter("skin").value_or_f64(0.5)?;
 
             if !(epsilon > 0.0) || !(sigma > 0.0) || !(cutoff > 0.0) {
                 return Err(self.fail("epsilon, sigma and cutoff must all be positive"));
+            }
+            if skin < 0.0 || !skin.is_finite() {
+                return Err(self.fail("skin must be non-negative and finite"));
             }
 
             let energy_shift = if shift {
@@ -867,48 +992,97 @@ pub mod lennard_jones {
                 0.0
             };
 
-            let pairs = build_neighbor_list(
+            self.nl_cache.set_skin(skin);
+            let (pairs, _) = self.nl_cache.get_or_update(
                 atoms,
                 &NeighborListOptions {
                     cutoff,
                     full: false,
-                    store_vectors: true,
+                    store_vectors: false,
                     store_distances: false,
                     ..NeighborListOptions::default()
                 },
             )?;
 
             let natoms = atoms.size();
-            let mut energy = 0.0;
-            let mut forces = vec![0.0; 3 * natoms];
-            let mut virial = Mat3::default();
-
+            let cell_mat = *atoms.cell().matrix();
+            let b0 = cell_mat.row(0);
+            let b1 = cell_mat.row(1);
+            let b2 = cell_mat.row(2);
+            self.soa.load_from_aos(atoms.positions());
+            let px = &self.soa.x;
+            let py = &self.soa.y;
+            let pz = &self.soa.z;
+            let cutoff2 = cutoff * cutoff;
             let sigma2 = sigma * sigma;
-            for k in 0..pairs.size() {
-                let dr = Vec3::load(&pairs.vectors[3 * k..3 * k + 3]);
-                let r2 = dr.norm2();
-                if r2 <= 0.0 {
-                    continue;
-                }
-                let inv2 = sigma2 / r2;
-                let inv6 = inv2 * inv2 * inv2;
-                let inv12 = inv6 * inv6;
-                energy += 4.0 * epsilon * (inv12 - inv6) - energy_shift;
+            let npairs = pairs.size();
 
-                // F_i = -(24 eps / r^2) (2 (s/r)^12 - (s/r)^6) dr, and F_j = -F_i.
-                let coefficient = 24.0 * epsilon * (2.0 * inv12 - inv6) / r2;
-                let force_on_i = dr * (-coefficient);
+            let eval_range = |start: usize, end: usize| -> (f64, Vec<f64>, Mat3) {
+                let mut e_loc = 0.0;
+                let mut f_loc = vec![0.0; 3 * natoms];
+                let mut v_loc = Mat3::default();
+                for k in start..end {
+                    let i = pairs.i[k] as usize;
+                    let j = pairs.j[k] as usize;
+                    let sx = pairs.shifts[3 * k] as f64;
+                    let sy = pairs.shifts[3 * k + 1] as f64;
+                    let sz = pairs.shifts[3 * k + 2] as f64;
+                    let dr = Vec3::new(
+                        px[j] - px[i] + b0.x * sx + b1.x * sy + b2.x * sz,
+                        py[j] - py[i] + b0.y * sx + b1.y * sy + b2.y * sz,
+                        pz[j] - pz[i] + b0.z * sx + b1.z * sy + b2.z * sz,
+                    );
+                    let r2 = dr.norm2();
+                    if r2 <= 0.0 || r2 >= cutoff2 {
+                        continue;
+                    }
+                    let inv2 = sigma2 / r2;
+                    let inv6 = inv2 * inv2 * inv2;
+                    let inv12 = inv6 * inv6;
+                    e_loc += 4.0 * epsilon * (inv12 - inv6) - energy_shift;
 
-                let i = pairs.i[k] as usize;
-                let j = pairs.j[k] as usize;
-                for a in 0..3 {
-                    forces[3 * i + a] += force_on_i[a];
-                    forces[3 * j + a] -= force_on_i[a];
-                    for b in 0..3 {
-                        virial[(a, b)] += force_on_i[a] * dr[b];
+                    // F_i = -(24 eps / r^2) (2 (s/r)^12 - (s/r)^6) dr, and F_j = -F_i.
+                    let coefficient = 24.0 * epsilon * (2.0 * inv12 - inv6) / r2;
+                    let force_on_i = dr * (-coefficient);
+
+                    for a in 0..3 {
+                        f_loc[3 * i + a] += force_on_i[a];
+                        f_loc[3 * j + a] -= force_on_i[a];
+                        for b in 0..3 {
+                            v_loc[(a, b)] += force_on_i[a] * dr[b];
+                        }
                     }
                 }
-            }
+                (e_loc, f_loc, v_loc)
+            };
+
+            let (energy, forces, mut virial) = if npairs >= 4096 {
+                use rayon::prelude::*;
+                let nthreads = rayon::current_num_threads().max(1);
+                let chunk = npairs.div_ceil(nthreads);
+                (0..nthreads)
+                    .into_par_iter()
+                    .map(|tid| {
+                        let start = (tid * chunk).min(npairs);
+                        let end = (start + chunk).min(npairs);
+                        eval_range(start, end)
+                    })
+                    .reduce(
+                        || (0.0, vec![0.0; 3 * natoms], Mat3::default()),
+                        |(mut e1, mut f1, mut v1), (e2, f2, v2)| {
+                            e1 += e2;
+                            for (dst, src) in f1.iter_mut().zip(f2.iter()) {
+                                *dst += *src;
+                            }
+                            for idx in 0..9 {
+                                v1.m[idx] += v2.m[idx];
+                            }
+                            (e1, f1, v1)
+                        },
+                    )
+            } else {
+                eval_range(0, npairs)
+            };
 
             self.state.results.energy = Some(energy);
             self.state.results.free_energy = Some(energy);
@@ -926,7 +1100,10 @@ pub mod lennard_jones {
     }
 }
 
+pub use batch::*;
+pub use bias::*;
 pub use calculator::*;
+pub use execution::*;
 pub use file_io_calculator::*;
 pub use lennard_jones::*;
 pub use mlip::*;

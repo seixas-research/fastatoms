@@ -1,3 +1,6 @@
+pub mod search;
+pub use search::*;
+
 pub mod pointgroup {
     use std::fmt;
 
@@ -254,7 +257,7 @@ pub mod standardize {
     use crate::core::cell::Cell;
     use crate::core::vec3::{cross, dot, Mat3, Vec3};
     use crate::error::{FastAtomsError, Result};
-    use crate::phonon::symmetry::{find_symmetry, SymmetryDataset};
+    use crate::symmetry::search::{find_symmetry, SymmetryDataset};
     use crate::symmetry::pointgroup::{
         classify_rotation, crystal_system_name, identify_point_group, rotation_order,
         CrystalSystem, PointGroup, RotationType,
@@ -1031,14 +1034,14 @@ pub mod spacegroup {
     use crate::core::atoms::Atoms;
     use crate::core::vec3::{cross, dot, Mat3, Vec3};
     use crate::error::{FastAtomsError, Result};
-    use crate::phonon::symmetry::site_symmetry;
+    use crate::symmetry::search::site_symmetry;
     use crate::symmetry::pointgroup::{
         classify_rotation, crystal_system_name, identify_point_group, rotation_order,
         CrystalSystem, PointGroup, RotationType,
     };
     use crate::symmetry::standardize::{analyse_cell, centring_letter, primitive_cell, Centring};
 
-    pub use crate::phonon::symmetry::{
+    pub use crate::symmetry::search::{
         find_symmetry, lattice_point_group, SymmetryDataset, SymmetryOperation,
     };
 

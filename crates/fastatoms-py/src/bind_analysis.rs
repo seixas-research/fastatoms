@@ -476,9 +476,67 @@ fn surface_tension(
     Ok(PySurfaceTension { inner: st })
 }
 
+#[pyfunction]
+#[pyo3(signature = (atoms, wavelength_a=1.5406, two_theta_max_deg=90.0, merge_tol_deg=0.05))]
+fn powder_xrd<'py>(
+    py: Python<'py>,
+    atoms: &PyAtoms,
+    wavelength_a: f64,
+    two_theta_max_deg: f64,
+    merge_tol_deg: f64,
+) -> PyResult<Py<pyo3::types::PyDict>> {
+    let snap = atoms.to_core_cloned()?;
+    let pat = py
+        .detach(|| {
+            fastatoms_core::analysis::diffraction::powder_xrd(
+                &snap,
+                wavelength_a,
+                two_theta_max_deg,
+                merge_tol_deg,
+            )
+        })
+        .map_err(to_py_err)?;
+    let dict = pyo3::types::PyDict::new(py);
+    dict.set_item("wavelength_a", pat.wavelength_a)?;
+    dict.set_item(
+        "two_theta_deg",
+        crate::helpers::vec_to_array1(py, pat.two_theta_deg),
+    )?;
+    dict.set_item(
+        "intensities",
+        crate::helpers::vec_to_array1(py, pat.intensities),
+    )?;
+    dict.set_item(
+        "d_spacings_a",
+        crate::helpers::vec_to_array1(py, pat.d_spacings_a),
+    )?;
+    let hkls: Vec<(i32, i32, i32)> = pat.hkls.into_iter().map(|h| (h[0], h[1], h[2])).collect();
+    dict.set_item("hkls", hkls)?;
+    Ok(dict.unbind())
+}
+
+#[pyfunction]
+#[pyo3(signature = (atoms, l=6, cutoff=4.0))]
+fn steinhardt_ql<'py>(
+    py: Python<'py>,
+    atoms: &PyAtoms,
+    l: usize,
+    cutoff: f64,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let snap = atoms.to_core_cloned()?;
+    let vals = py
+        .detach(|| fastatoms_core::analysis::diffraction::steinhardt_ql(&snap, l, cutoff))
+        .map_err(to_py_err)?;
+    Ok(crate::helpers::vec_to_array1(py, vals))
+}
+
 pub fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let sub = PyModule::new(py, "analysis")?;
     sub.add("mN_per_m", MILLI_NEWTON_PER_METRE)?;
+    sub.add(
+        "CU_KA_WAVELENGTH_A",
+        fastatoms_core::analysis::diffraction::CU_KA_WAVELENGTH_A,
+    )?;
 
     sub.add_class::<PyRadialDistribution>()?;
     sub.add_class::<PyRadialDistributionAccumulator>()?;
@@ -496,6 +554,15 @@ pub fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
     sub.add_function(wrap_pyfunction!(pressure_tensor, &sub)?)?;
     sub.add_function(wrap_pyfunction!(surface_tension_from_pressures, &sub)?)?;
     sub.add_function(wrap_pyfunction!(surface_tension, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(powder_xrd, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(steinhardt_ql, &sub)?)?;
+
+    // Re-export stress/pressure helpers inside `fastatoms.analysis` as well.
+    for name in ["kinetic_stress", "total_stress", "instantaneous_pressure"] {
+        if let Ok(obj) = parent.getattr(name) {
+            sub.add(name, obj)?;
+        }
+    }
 
     parent.add_submodule(&sub)?;
     let sys = py.import("sys")?;
