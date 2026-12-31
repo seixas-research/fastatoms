@@ -1,5 +1,15 @@
+pub mod ibz;
+pub mod ita_table;
+pub mod magnetic;
+pub mod molecular;
 pub mod search;
+pub mod spin_group;
+pub mod subperiodic;
+pub use ibz::*;
+pub use ita_table::*;
+pub use molecular::*;
 pub use search::*;
+pub use subperiodic::*;
 
 pub mod pointgroup {
     use std::fmt;
@@ -399,7 +409,22 @@ pub mod standardize {
                     }
                 }
                 if !reduced {
-                    basis[placed] = pivot_row;
+                    let mut p = pivot_row;
+                    if p[column] < 0 {
+                        for c in 0..3 {
+                            p[c] = -p[c];
+                        }
+                    }
+                    // Reduce entries above pivot in this column into [0, p[column]).
+                    for prev in 0..placed {
+                        let q = basis[prev][column].div_euclid(p[column]);
+                        if q != 0 {
+                            for c in 0..3 {
+                                basis[prev][c] -= q * p[c];
+                            }
+                        }
+                    }
+                    basis[placed] = p;
                     placed += 1;
                     rows.remove(pivot);
                     break;
@@ -678,47 +703,69 @@ pub mod standardize {
                 (if xi < -eps { 1 } else { 0 })
                     + (if eta < -eps { 1 } else { 0 })
                     + (if zeta < -eps { 1 } else { 0 });
-            let zeros = (if xi.abs() < eps { 1 } else { 0 })
-                + (if eta.abs() < eps { 1 } else { 0 })
-                + (if zeta.abs() < eps { 1 } else { 0 });
+            let zeros = (if xi.abs() <= eps { 1 } else { 0 })
+                + (if eta.abs() <= eps { 1 } else { 0 })
+                + (if zeta.abs() <= eps { 1 } else { 0 });
             let want_positive = zeros == 0 && negatives % 2 == 0;
-            if zeros == 0 {
-                let wrong = if want_positive {
-                    negatives > 0
-                } else {
-                    negatives < 3
-                };
-                if wrong {
-                    let sx = if want_positive {
-                        if eta < 0.0 && zeta < 0.0 { -1.0 } else { 1.0 }
-                    } else if eta > 0.0 && zeta > 0.0 {
-                        -1.0
-                    } else {
-                        1.0
-                    };
-                    let sy = if want_positive {
-                        if xi < 0.0 && zeta < 0.0 { -1.0 } else { 1.0 }
-                    } else if xi > 0.0 && zeta > 0.0 {
-                        -1.0
-                    } else {
-                        1.0
-                    };
-                    let sz = if want_positive {
-                        if xi < 0.0 && eta < 0.0 { -1.0 } else { 1.0 }
-                    } else if xi > 0.0 && eta > 0.0 {
-                        -1.0
-                    } else {
-                        1.0
-                    };
-                    let flip = Mat3::diagonal(sx, sy, sz);
-                    if (flip.determinant() - 1.0).abs() < 1e-9
-                        && (sx * sy * sz - 1.0).abs() < 1e-9
-                        && (sx < 0.0 || sy < 0.0 || sz < 0.0)
-                    {
-                        apply(&mut cell, &mut transform, flip);
-                        changed = true;
-                        continue;
+            // Krivy–Gruber Steps 3 & 4: Type I requires all 3 > 0; Type II (including
+            // any zero dot product) requires all 3 <= 0.
+            let wrong = if want_positive {
+                negatives > 0
+            } else {
+                xi > eps || eta > eps || zeta > eps
+            };
+            if wrong {
+                let mut s = [1.0f64; 3];
+                if want_positive {
+                    if eta < -eps && zeta < -eps {
+                        s[0] = -1.0;
                     }
+                    if xi < -eps && zeta < -eps {
+                        s[1] = -1.0;
+                    }
+                    if xi < -eps && eta < -eps {
+                        s[2] = -1.0;
+                    }
+                } else {
+                    // Type II: flip signs to make xi, eta, zeta all <= 0 while keeping det = +1.
+                    let mut p = [1i32; 3];
+                    let mut zero_idx = None;
+                    if xi > eps {
+                        p[0] = -1;
+                    } else if xi.abs() <= eps {
+                        zero_idx = Some(0);
+                    }
+                    if eta > eps {
+                        p[1] = -1;
+                    } else if eta.abs() <= eps {
+                        zero_idx = Some(1);
+                    }
+                    if zeta > eps {
+                        p[2] = -1;
+                    } else if zeta.abs() <= eps {
+                        zero_idx = Some(2);
+                    }
+                    if p[0] * p[1] * p[2] < 0 {
+                        if let Some(zi) = zero_idx {
+                            p[zi] = -1;
+                        }
+                    }
+                    // For row signs (sx, sy, sz): xi' = sy*sz*xi, eta' = sx*sz*eta, zeta' = sx*sy*zeta.
+                    // Setting sx = p[1]*p[2], sy = p[0]*p[2], sz = p[0]*p[1] achieves sx*sy*sz = 1
+                    // and transforms (xi, eta, zeta) by (p[0], p[1], p[2]) when p[0]*p[1]*p[2] == 1!
+                    if p[0] * p[1] * p[2] == 1 {
+                        s[0] = (p[1] * p[2]) as f64;
+                        s[1] = (p[0] * p[2]) as f64;
+                        s[2] = (p[0] * p[1]) as f64;
+                    }
+                }
+                let flip = Mat3::diagonal(s[0], s[1], s[2]);
+                if (flip.determinant() - 1.0).abs() < 1e-9
+                    && (s[0] < 0.0 || s[1] < 0.0 || s[2] < 0.0)
+                {
+                    apply(&mut cell, &mut transform, flip);
+                    changed = true;
+                    continue;
                 }
             }
 
@@ -780,7 +827,11 @@ pub mod standardize {
         tolerance: f64,
     ) -> Result<Mat3> {
         let scale = lattice.determinant().abs().cbrt();
-        let points = lattice_points(lattice, 6.0 * scale);
+        let max_len = (0..3)
+            .map(|r| lattice.row(r).norm())
+            .fold(0.0f64, f64::max);
+        let radius = (6.0 * scale).max(1.5 * max_len);
+        let points = lattice_points(lattice, radius);
         let straight = tolerance + 1e-6 * scale;
 
         let shortest = |direction: Vec3| -> Result<Vec3> {
@@ -993,6 +1044,21 @@ pub mod standardize {
                 centring = candidate;
                 break;
             }
+            // Handle reverse rhombohedral setting ((1/3,2/3,1/3), (2/3,1/3,2/3)):
+            // flip a -> -a, b -> -b (det = +1) to canonicalize to obverse R.
+            if candidate == Centring::R {
+                let reverse_vecs = [
+                    Vec3::new(1.0 / 3.0, 2.0 / 3.0, 1.0 / 3.0),
+                    Vec3::new(2.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0),
+                ];
+                if reverse_vecs.into_iter().all(is_lattice_vector) {
+                    for k in 0..6 {
+                        conventional.m[k] = -conventional.m[k];
+                    }
+                    centring = Centring::R;
+                    break;
+                }
+            }
         }
 
         Ok(CellAnalysis {
@@ -1039,7 +1105,9 @@ pub mod spacegroup {
         classify_rotation, crystal_system_name, identify_point_group, rotation_order,
         CrystalSystem, PointGroup, RotationType,
     };
-    use crate::symmetry::standardize::{analyse_cell, centring_letter, primitive_cell, Centring};
+    use crate::symmetry::standardize::{
+        analyse_cell, centring_letter, centring_vectors, primitive_cell, Centring,
+    };
 
     pub use crate::symmetry::search::{
         find_symmetry, lattice_point_group, SymmetryDataset, SymmetryOperation,
@@ -1429,9 +1497,28 @@ pub mod spacegroup {
         }
     }
 
+    /// Check whether proper rotation `r_cart` (row-vector convention `v' = v * R`)
+    /// is a positive (right-handed counter-clockwise) rotation of `+2π/order`
+    /// around `axis_cart` (distinguishes all 11 enantiomorphic space-group pairs!).
+    fn is_positive_handed_rotation(r_cart: &Mat3, axis_cart: Vec3, order: i32) -> bool {
+        if order <= 2 {
+            return true;
+        }
+        let u = axis_cart.normalized();
+        let ref_v = if u.x.abs() < 0.8 {
+            Vec3::new(1.0, 0.0, 0.0)
+        } else {
+            Vec3::new(0.0, 1.0, 0.0)
+        };
+        let perp = u.cross(ref_v).normalized();
+        let rotated = perp * *r_cart;
+        u.dot(perp.cross(rotated)) > 0.0
+    }
+
     fn analyse_direction(
         operations: &[SymmetryOperation],
         family: &[Vec3],
+        conventional_cell: &Mat3,
     ) -> Result<DirectionSymbols> {
         let mut out = DirectionSymbols::default();
         let mut best_order = 0i32;
@@ -1439,6 +1526,7 @@ pub mod spacegroup {
         let mut glides: Vec<&'static str> = Vec::new();
 
         for &direction in family {
+            let dir_cart = direction * *conventional_cell;
             for op in operations {
                 let rtype = classify_rotation(&op.rotation)?;
                 if rtype == RotationType::Identity || rtype == RotationType::Inversion {
@@ -1454,6 +1542,9 @@ pub mod spacegroup {
                     continue;
                 }
                 let order = rotation_order(rtype);
+                if order > 2 && !is_positive_handed_rotation(&op.cartesian_rotation, dir_cart, order) {
+                    continue;
+                }
                 let magnitude = order.abs();
                 let screw = if order > 0 {
                     screw_index(intrinsic, direction, magnitude)
@@ -1553,46 +1644,29 @@ pub mod spacegroup {
             }
             k += 1;
         }
-        out
+        // Canonicalize orientation-variant Hermann–Mauguin point group symbols
+        // so Schoenflies indexing counts across both settings (e.g. D2d, D3, C3v, D3d, D3h).
+        match out.as_str() {
+            "-4m2" => "-42m".to_string(),
+            "321" => "312".to_string(),
+            "31m" => "3m1".to_string(),
+            "-3m1" => "-31m".to_string(),
+            "-62m" => "-6m2".to_string(),
+            _ => out,
+        }
     }
 
-    pub fn analyse(atoms: &Atoms, tolerance: f64) -> Result<SpaceGroup> {
-        if atoms.empty() || !atoms.cell().is_invertible() {
-            return Err(FastAtomsError::symmetry(
-                "determining a space group needs atoms and a cell that spans three dimensions",
-            ));
-        }
-
-        let cell = analyse_cell(atoms, tolerance)?;
-        let point_group = cell.point_group.clone();
-        let system = cell.system;
-        let centring = cell.centring;
-        let primitive_atoms = cell.primitive_atoms;
-        let conventional_atoms = cell.conventional_atoms;
-
-        let primitive = if cell.input_multiplicity == 1 {
-            atoms.clone()
-        } else {
-            primitive_cell(atoms, tolerance)?
-        };
-        let dataset = find_symmetry(&primitive, tolerance)?;
-        let operations = dataset.operations.clone();
-
-        let p = cell.conventional_cell * *primitive.cell().inverse_matrix();
-        let p_inverse = p.inverse();
-        let mut conventional = Vec::with_capacity(operations.len());
-        for op in &operations {
-            let mut moved = op.clone();
-            moved.rotation = p * op.rotation * p_inverse;
-            let t = op.translation * p_inverse;
-            moved.translation = Vec3::new(wrap01(t.x), wrap01(t.y), wrap01(t.z));
-            conventional.push(moved);
-        }
-
+    fn build_symbol_for_ops(
+        ops: &[SymmetryOperation],
+        system: CrystalSystem,
+        centring: Centring,
+        centrosymmetric: bool,
+        conv_cell: &Mat3,
+    ) -> Result<(String, String)> {
         let directions = directions_for(system);
-        let primary = analyse_direction(&conventional, &directions.primary)?;
-        let secondary = analyse_direction(&conventional, &directions.secondary)?;
-        let tertiary = analyse_direction(&conventional, &directions.tertiary)?;
+        let primary = analyse_direction(ops, &directions.primary, conv_cell)?;
+        let secondary = analyse_direction(ops, &directions.secondary, conv_cell)?;
+        let tertiary = analyse_direction(ops, &directions.tertiary, conv_cell)?;
 
         let keep_both = matches!(
             system,
@@ -1606,7 +1680,7 @@ pub mod spacegroup {
         let mut full = symbol.clone();
 
         if system == CrystalSystem::Triclinic {
-            symbol.push_str(if point_group.centrosymmetric { "-1" } else { "1" });
+            symbol.push_str(if centrosymmetric { "-1" } else { "1" });
             full = symbol.clone();
         } else {
             let one = short_entry(&primary, keep_both);
@@ -1633,8 +1707,141 @@ pub mod spacegroup {
             full.push(' ');
             full.push_str(&full_entry(&tertiary));
         }
+        Ok((symbol, full))
+    }
 
-        let number = space_group_number(&symbol);
+    fn transform_centring(centring: Centring, perm: &Mat3) -> Centring {
+        match centring {
+            Centring::P | Centring::I | Centring::F | Centring::R => centring,
+            Centring::A | Centring::B | Centring::C => {
+                let v = match centring {
+                    Centring::A => Vec3::new(0.0, 0.5, 0.5),
+                    Centring::B => Vec3::new(0.5, 0.0, 0.5),
+                    Centring::C => Vec3::new(0.5, 0.5, 0.0),
+                    _ => unreachable!(),
+                };
+                let tv = v * perm.inverse();
+                let hx = (tv.x - tv.x.round()).abs() > 0.25;
+                let hy = (tv.y - tv.y.round()).abs() > 0.25;
+                let hz = (tv.z - tv.z.round()).abs() > 0.25;
+                match (hx, hy, hz) {
+                    (false, true, true) => Centring::A,
+                    (true, false, true) => Centring::B,
+                    (true, true, false) => Centring::C,
+                    _ => centring,
+                }
+            }
+        }
+    }
+
+    pub fn analyse(atoms: &Atoms, tolerance: f64) -> Result<SpaceGroup> {
+        if atoms.empty() || !atoms.cell().is_invertible() {
+            return Err(FastAtomsError::symmetry(
+                "determining a space group needs atoms and a cell that spans three dimensions",
+            ));
+        }
+
+        let cell = analyse_cell(atoms, tolerance)?;
+        let point_group = cell.point_group.clone();
+        let system = cell.system;
+        let centring = cell.centring;
+        let primitive_atoms = cell.primitive_atoms;
+        let conventional_atoms = cell.conventional_atoms;
+
+        let primitive = if cell.input_multiplicity == 1 {
+            atoms.clone()
+        } else {
+            primitive_cell(atoms, tolerance)?
+        };
+        let dataset = find_symmetry(&primitive, tolerance)?;
+        let operations = dataset.operations.clone();
+
+        let p = cell.conventional_cell * *primitive.cell().inverse_matrix();
+        let p_inverse = p.inverse();
+        let mut cvecs = vec![Vec3::new(0.0, 0.0, 0.0)];
+        cvecs.extend(centring_vectors(centring));
+        let mut conventional = Vec::with_capacity(operations.len() * cvecs.len());
+        for op in &operations {
+            let rot = p * op.rotation * p_inverse;
+            let t_base = op.translation * p_inverse;
+            for &cv in &cvecs {
+                let t = Vec3::new(
+                    wrap01(t_base.x + cv.x),
+                    wrap01(t_base.y + cv.y),
+                    wrap01(t_base.z + cv.z),
+                );
+                let duplicate = conventional.iter().any(|existing: &SymmetryOperation| {
+                    (0..9).all(|k| (existing.rotation.m[k] - rot.m[k]).abs() < 1e-4)
+                        && (existing.translation - t).norm() < 1e-4
+                });
+                if !duplicate {
+                    let mut moved = op.clone();
+                    moved.rotation = rot;
+                    moved.translation = t;
+                    conventional.push(moved);
+                }
+            }
+        }
+
+        let (mut symbol, mut full) = build_symbol_for_ops(
+            &conventional,
+            system,
+            centring,
+            point_group.centrosymmetric,
+            &cell.conventional_cell,
+        )?;
+        let mut number = space_group_number(&symbol);
+
+        // Canonicalize non-standard orthorhombic / monoclinic settings (e.g. Pbnm -> Pnma,
+        // P2_1/n -> P2_1/c) by testing standard right-handed basis transformations.
+        if number == 0 && matches!(system, CrystalSystem::Orthorhombic | CrystalSystem::Monoclinic) {
+            let candidates: Vec<Mat3> = if system == CrystalSystem::Orthorhombic {
+                vec![
+                    Mat3::new(0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0), // b, c, a
+                    Mat3::new(0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0), // c, a, b
+                    Mat3::new(0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0), // b, a, -c
+                    Mat3::new(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0), // a, c, -b
+                    Mat3::new(0.0, 0.0, 1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 0.0), // c, b, -a
+                ]
+            } else {
+                // Monoclinic unique-b cell choices (a,b,c) -> (-c,b,a), (a,b,a+c), (a+c,b,-a)
+                vec![
+                    Mat3::new(0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0),
+                    Mat3::new(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0),
+                    Mat3::new(1.0, 0.0, 1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 0.0),
+                ]
+            };
+            for perm in candidates {
+                let perm_inv = perm.inverse();
+                let new_cell = perm * cell.conventional_cell;
+                let new_centring = transform_centring(centring, &perm);
+                let new_ops: Vec<SymmetryOperation> = conventional
+                    .iter()
+                    .map(|op| {
+                        let mut m = op.clone();
+                        m.rotation = perm * op.rotation * perm_inv;
+                        let t = op.translation * perm_inv;
+                        m.translation = Vec3::new(wrap01(t.x), wrap01(t.y), wrap01(t.z));
+                        m
+                    })
+                    .collect();
+                if let Ok((cand_sym, cand_full)) = build_symbol_for_ops(
+                    &new_ops,
+                    system,
+                    new_centring,
+                    point_group.centrosymmetric,
+                    &new_cell,
+                ) {
+                    let cand_num = space_group_number(&cand_sym);
+                    if cand_num > 0 {
+                        symbol = cand_sym;
+                        full = cand_full;
+                        number = cand_num;
+                        break;
+                    }
+                }
+            }
+        }
         let schoenflies = if number > 0 {
             let mut index = 0i32;
             let target_pg = point_group_of_symbol(&symbol);
@@ -1716,3 +1923,149 @@ pub mod spacegroup {
 pub use pointgroup::*;
 pub use spacegroup::*;
 pub use standardize::*;
+
+#[cfg(test)]
+mod phase2_symmetry_tests {
+    use super::*;
+    use crate::core::atoms::Atoms;
+    use crate::core::cell::Cell;
+    use crate::core::vec3::{Mat3, Vec3};
+
+    fn atoms_from_frac(cell_mat: Mat3, z_num: i32, frac: &[Vec3]) -> Atoms {
+        let cell = Cell::new(cell_mat, [true, true, true]);
+        let mut numbers = Vec::with_capacity(frac.len());
+        let mut positions = Vec::with_capacity(frac.len() * 3);
+        for &f in frac {
+            let p = f * cell_mat;
+            numbers.push(z_num);
+            positions.push(p.x);
+            positions.push(p.y);
+            positions.push(p.z);
+        }
+        Atoms::new(numbers, positions, cell).unwrap()
+    }
+
+    #[test]
+    fn enantiomorphic_p41_and_p43_are_distinguished() {
+        let cell_mat = Mat3::from_rows(
+            Vec3::new(5.0, 0.0, 0.0),
+            Vec3::new(0.0, 5.0, 0.0),
+            Vec3::new(0.0, 0.0, 7.0),
+        );
+        let (x, y, z) = (0.17, 0.29, 0.11);
+        let frac_41 = [
+            Vec3::new(x, y, z),
+            Vec3::new(-y + 1.0, x, z + 0.25),
+            Vec3::new(-x + 1.0, -y + 1.0, z + 0.50),
+            Vec3::new(y, -x + 1.0, z + 0.75),
+        ];
+        let frac_43 = [
+            Vec3::new(x, y, z),
+            Vec3::new(-y + 1.0, x, z + 0.75),
+            Vec3::new(-x + 1.0, -y + 1.0, z + 0.50),
+            Vec3::new(y, -x + 1.0, z + 0.25),
+        ];
+        let sg_41 = spacegroup::analyse(&atoms_from_frac(cell_mat, 14, &frac_41), 1e-3).unwrap();
+        let sg_43 = spacegroup::analyse(&atoms_from_frac(cell_mat, 14, &frac_43), 1e-3).unwrap();
+        assert_eq!(sg_41.number, 76, "expected P4_1 (#76), got {} ({})", sg_41.number, sg_41.hermann_mauguin);
+        assert_eq!(sg_43.number, 78, "expected P4_3 (#78), got {} ({})", sg_43.number, sg_43.hermann_mauguin);
+    }
+
+    #[test]
+    fn nonstandard_pbnm_canonicalizes_to_pnma() {
+        let cell_mat = Mat3::from_rows(
+            Vec3::new(5.4, 0.0, 0.0),
+            Vec3::new(0.0, 5.6, 0.0),
+            Vec3::new(0.0, 0.0, 7.8),
+        );
+        let (x, y, z): (f64, f64, f64) = (0.13, 0.21, 0.07);
+        let pts = [
+            (x, y, z),
+            (0.5 - x, 0.5 + y, 0.5 - z),
+            (-x, -y, 0.5 + z),
+            (0.5 + x, 0.5 - y, -z),
+            (-x, -y, -z),
+            (0.5 + x, 0.5 - y, 0.5 + z),
+            (x, y, 0.5 - z),
+            (0.5 - x, 0.5 + y, z),
+        ];
+        let frac: Vec<Vec3> = pts
+            .iter()
+            .map(|&(fx, fy, fz)| Vec3::new(fx.rem_euclid(1.0), fy.rem_euclid(1.0), fz.rem_euclid(1.0)))
+            .collect();
+        let sg = spacegroup::analyse(&atoms_from_frac(cell_mat, 26, &frac), 1e-3).unwrap();
+        assert_eq!(sg.number, 62, "expected Pnma (#62), got {} ({})", sg.number, sg.hermann_mauguin);
+    }
+
+    #[test]
+    fn double_glide_cmce_identified_via_centred_cosets() {
+        let cell_mat = Mat3::from_rows(
+            Vec3::new(5.1, 0.0, 0.0),
+            Vec3::new(0.0, 6.3, 0.0),
+            Vec3::new(0.0, 0.0, 7.5),
+        );
+        let (x, y, z): (f64, f64, f64) = (0.14, 0.19, 0.11);
+        let base = [
+            (x, y, z),
+            (-x, -y + 0.5, z + 0.5),
+            (-x, y + 0.5, -z + 0.5),
+            (x, -y, -z),
+            (-x, -y, -z),
+            (x, y + 0.5, -z + 0.5),
+            (x, -y + 0.5, z + 0.5),
+            (-x, y, z),
+        ];
+        let mut frac = Vec::with_capacity(16);
+        for &(cx, cy, cz) in &[(0.0, 0.0, 0.0), (0.5, 0.5, 0.0)] {
+            for &(fx, fy, fz) in &base {
+                frac.push(Vec3::new(
+                    (fx + cx).rem_euclid(1.0),
+                    (fy + cy).rem_euclid(1.0),
+                    (fz + cz).rem_euclid(1.0),
+                ));
+            }
+        }
+        let sg = spacegroup::analyse(&atoms_from_frac(cell_mat, 14, &frac), 1e-3).unwrap();
+        assert_eq!(sg.number, 64, "expected Cmce (#64), got {} ({})", sg.number, sg.hermann_mauguin);
+    }
+
+    #[test]
+    fn graphene_slab_with_large_vacuum_succeeds() {
+        let a = 2.46_f64;
+        let cell_mat = Mat3::from_rows(
+            Vec3::new(a, 0.0, 0.0),
+            Vec3::new(0.5 * a, 0.5 * 3.0_f64.sqrt() * a, 0.0),
+            Vec3::new(0.0, 0.0, 30.0),
+        );
+        let atoms = atoms_from_frac(
+            cell_mat,
+            6,
+            &[
+                Vec3::new(1.0 / 3.0, 1.0 / 3.0, 0.5),
+                Vec3::new(2.0 / 3.0, 2.0 / 3.0, 0.5),
+            ],
+        );
+        let ds = find_symmetry(&atoms, 1e-3).unwrap();
+        assert_eq!(ds.operations.len(), 24);
+        let sg = spacegroup::analyse(&atoms, 1e-3).unwrap();
+        assert_eq!(sg.number, 191, "expected P6/mmm (#191), got {} ({})", sg.number, sg.hermann_mauguin);
+    }
+
+    #[test]
+    fn niggli_monoclinic_type2_normalizes_obtuse_beta() {
+        let cell_mat = Mat3::from_rows(
+            Vec3::new(4.0, 0.0, 0.0),
+            Vec3::new(0.0, 5.0, 0.0),
+            Vec3::new(3.0, 0.0, 3.0 * 3.0_f64.sqrt()),
+        );
+        let atoms = atoms_from_frac(cell_mat, 14, &[Vec3::new(0.0, 0.0, 0.0)]);
+        let reduced = niggli_reduce(&atoms, 1e-6).unwrap();
+        let m = *reduced.cell().matrix();
+        let a = m.row(0);
+        let b = m.row(1);
+        let c = m.row(2);
+        assert!(crate::core::vec3::dot(b, c) <= 1e-6);
+        assert!(crate::core::vec3::dot(a, c) <= 1e-6);
+        assert!(crate::core::vec3::dot(a, b) <= 1e-6);
+    }
+}

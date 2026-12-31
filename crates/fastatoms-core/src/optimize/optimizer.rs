@@ -5,11 +5,13 @@ use crate::optimize::line_search::{
     line_search, line_search_from_string, line_search_name, LineSearchKind, LineSearchOptions,
     LineSearchResult,
 };
-use crate::optimize::types_math::vector_math::{dot, max_row_norm, max_row_norm_range, scale, scaled, subtract};
+use crate::optimize::types_math::vector_math::{dot, max_general_norm, max_row_norm_range, scale, scaled, subtract};
 use crate::optimize::types_math::{
     Evaluation, OptimizationResult, OptimizationStep, StepCallback, StopReason,
 };
-use crate::optimize::variables::{AtomicVariables, CellVariables, CellVariablesOptions, Variables};
+use crate::optimize::variables::{
+    AtomicVariables, CellVariables, CellVariablesOptions, ExpCellVariables, Variables,
+};
 
 pub struct OptimizerState {
     pub parameters: Value,
@@ -234,9 +236,6 @@ pub trait Optimizer: Send + Sync {
         if x.is_empty() {
             return Err(self.fail("there is nothing to optimise: the coordinate vector is empty"));
         }
-        if x.len() % 3 != 0 {
-            return Err(self.fail("the coordinate vector length must be a multiple of three"));
-        }
 
         let threshold = self.fmax()?;
         let budget = self.max_steps()?;
@@ -264,7 +263,7 @@ pub trait Optimizer: Send + Sync {
                 step: step_index,
                 evaluations: evals,
                 energy: cur.energy,
-                fmax: max_row_norm(&cur.gradient)?,
+                fmax: max_general_norm(&cur.gradient),
                 atomic_fmax: max_row_norm_range(&cur.gradient, 0, atom_rows),
                 energy_change,
                 max_displacement: displacement,
@@ -280,7 +279,7 @@ pub trait Optimizer: Send + Sync {
             result.reason = reason;
             result.converged = reason == StopReason::Converged;
             result.energy = cur.energy;
-            result.fmax = max_row_norm(&cur.gradient)?;
+            result.fmax = max_general_norm(&cur.gradient);
             result.message = message;
             Ok(result)
         };
@@ -295,7 +294,7 @@ pub trait Optimizer: Send + Sync {
                 &current,
             );
         }
-        if max_row_norm(&current.gradient)? <= threshold {
+        if max_general_norm(&current.gradient) <= threshold {
             return finish(
                 result,
                 StopReason::Converged,
@@ -330,7 +329,7 @@ pub trait Optimizer: Send + Sync {
                                 slope_ref: &mut f64|
              -> Result<LineSearchResult> {
                 let mut attempt = search;
-                let longest = max_row_norm(&d)?;
+                let longest = max_general_norm(&d);
                 if longest <= 0.0 {
                     return Ok(LineSearchResult::default());
                 }
@@ -387,7 +386,7 @@ pub trait Optimizer: Send + Sync {
 
             let dx = subtract(&found.x, x)?;
             let dg = subtract(&found.evaluation.gradient, &current.gradient)?;
-            let displacement = max_row_norm(&dx)?;
+            let displacement = max_general_norm(&dx);
             let energy_change = found.evaluation.energy - current.energy;
 
             if !has_nat_unit && found.step > 0.0 {
@@ -416,7 +415,7 @@ pub trait Optimizer: Send + Sync {
                     &current,
                 );
             }
-            if max_row_norm(&current.gradient)? <= threshold {
+            if max_general_norm(&current.gradient) <= threshold {
                 let msg = format!("converged in {} steps", result.steps);
                 return finish(result, StopReason::Converged, msg, &current);
             }
@@ -458,9 +457,22 @@ pub trait Optimizer: Send + Sync {
                     }
                     opts.mask.copy_from_slice(&values);
                 }
-                Box::new(CellVariables::new(atoms, opts)?)
+                let cell_filter = self.parameter("cell_filter");
+                let use_exp = if !cell_filter.is_null() {
+                    let s = crate::util::text::canonical_key(cell_filter.as_string()?);
+                    matches!(s.as_str(), "exp" | "frechet" | "expcell" | "frechetcell")
+                } else {
+                    false
+                };
+                if use_exp {
+                    Box::new(ExpCellVariables::new(atoms, opts)?)
+                } else {
+                    Box::new(CellVariables::new(atoms, opts)?)
+                }
             };
 
+        let snapshot_positions = atoms.positions().to_vec();
+        let snapshot_cell = *atoms.cell().matrix();
         self.opt_state_mut().atom_rows = variables.atom_rows();
         let mut x = variables.pack(atoms)?;
         let res = {
@@ -472,7 +484,15 @@ pub trait Optimizer: Send + Sync {
             self.minimize(&mut objective, &mut x)
         };
         self.opt_state_mut().atom_rows = 0;
-        let result = res?;
+        let result = match res {
+            Ok(r) => r,
+            Err(err) => {
+                // Restore original geometry on calculator/optimizer error
+                let _ = atoms.set_cell_matrix(snapshot_cell, false);
+                let _ = atoms.set_positions(&snapshot_positions);
+                return Err(err);
+            }
+        };
         variables.unpack(&x, atoms)?;
         Ok(result)
     }

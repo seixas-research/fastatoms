@@ -516,6 +516,53 @@ fn powder_xrd<'py>(
 }
 
 #[pyfunction]
+#[pyo3(signature = (atoms, wavelength_a=1.5406, two_theta_max_deg=90.0, merge_tol_deg=0.05))]
+fn magnetic_neutron_diffraction<'py>(
+    py: Python<'py>,
+    atoms: &PyAtoms,
+    wavelength_a: f64,
+    two_theta_max_deg: f64,
+    merge_tol_deg: f64,
+) -> PyResult<Py<pyo3::types::PyDict>> {
+    let snap = atoms.to_core_cloned()?;
+    let pat = py
+        .detach(|| {
+            fastatoms_core::analysis::diffraction::magnetic_neutron_diffraction(
+                &snap,
+                wavelength_a,
+                two_theta_max_deg,
+                merge_tol_deg,
+            )
+        })
+        .map_err(to_py_err)?;
+    let dict = pyo3::types::PyDict::new(py);
+    dict.set_item("wavelength_a", pat.wavelength_a)?;
+    dict.set_item(
+        "two_theta_deg",
+        crate::helpers::vec_to_array1(py, pat.two_theta_deg),
+    )?;
+    dict.set_item(
+        "nuclear_intensities",
+        crate::helpers::vec_to_array1(py, pat.nuclear_intensities),
+    )?;
+    dict.set_item(
+        "magnetic_intensities",
+        crate::helpers::vec_to_array1(py, pat.magnetic_intensities),
+    )?;
+    dict.set_item(
+        "total_intensities",
+        crate::helpers::vec_to_array1(py, pat.total_intensities),
+    )?;
+    dict.set_item(
+        "d_spacings_a",
+        crate::helpers::vec_to_array1(py, pat.d_spacings_a),
+    )?;
+    let hkls: Vec<(i32, i32, i32)> = pat.hkls.into_iter().map(|h| (h[0], h[1], h[2])).collect();
+    dict.set_item("hkls", hkls)?;
+    Ok(dict.unbind())
+}
+
+#[pyfunction]
 #[pyo3(signature = (atoms, l=6, cutoff=4.0))]
 fn steinhardt_ql<'py>(
     py: Python<'py>,
@@ -528,6 +575,115 @@ fn steinhardt_ql<'py>(
         .detach(|| fastatoms_core::analysis::diffraction::steinhardt_ql(&snap, l, cutoff))
         .map_err(to_py_err)?;
     Ok(crate::helpers::vec_to_array1(py, vals))
+}
+
+#[pyfunction]
+#[pyo3(signature = (frames, timestep_fs=1.0, species=None, max_lag=None))]
+fn msd<'py>(
+    py: Python<'py>,
+    frames: &Bound<'_, PyAny>,
+    timestep_fs: f64,
+    species: Option<i32>,
+    max_lag: Option<usize>,
+) -> PyResult<Py<pyo3::types::PyDict>> {
+    let list = extract_frames(frames)?;
+    let res = py
+        .detach(|| {
+            fastatoms_core::analysis::trajectory_analysis::mean_square_displacement(
+                &list,
+                timestep_fs,
+                species,
+                max_lag,
+            )
+        })
+        .map_err(to_py_err)?;
+    let nlags = res.msd_xyz_a2.len();
+    let mut flat_xyz = Vec::with_capacity(3 * nlags);
+    for row in &res.msd_xyz_a2 {
+        flat_xyz.extend_from_slice(row);
+    }
+    let dict = pyo3::types::PyDict::new(py);
+    dict.set_item("times_fs", crate::helpers::vec_to_array1(py, res.times_fs))?;
+    dict.set_item("msd_a2", crate::helpers::vec_to_array1(py, res.msd_a2))?;
+    dict.set_item(
+        "msd_xyz_a2",
+        crate::helpers::vec_to_array2(py, flat_xyz, nlags, 3)?,
+    )?;
+    dict.set_item("diffusion_a2_per_fs", res.diffusion_a2_per_fs)?;
+    dict.set_item("diffusion_cm2_per_s", res.diffusion_cm2_per_s)?;
+    dict.set_item("natoms", res.natoms)?;
+    Ok(dict.unbind())
+}
+
+#[pyfunction]
+#[pyo3(signature = (frames, timestep_fs=1.0, species=None, max_lag=None))]
+fn vacf_vdos<'py>(
+    py: Python<'py>,
+    frames: &Bound<'_, PyAny>,
+    timestep_fs: f64,
+    species: Option<i32>,
+    max_lag: Option<usize>,
+) -> PyResult<Py<pyo3::types::PyDict>> {
+    let list = extract_frames(frames)?;
+    let res = py
+        .detach(|| {
+            fastatoms_core::analysis::trajectory_analysis::vacf_vdos(
+                &list,
+                timestep_fs,
+                species,
+                max_lag,
+            )
+        })
+        .map_err(to_py_err)?;
+    let dict = pyo3::types::PyDict::new(py);
+    dict.set_item("times_fs", crate::helpers::vec_to_array1(py, res.times_fs))?;
+    dict.set_item("vacf", crate::helpers::vec_to_array1(py, res.vacf))?;
+    dict.set_item(
+        "raw_vacf_a2_per_fs2",
+        crate::helpers::vec_to_array1(py, res.raw_vacf_a2_per_fs2),
+    )?;
+    dict.set_item(
+        "frequencies_thz",
+        crate::helpers::vec_to_array1(py, res.frequencies_thz),
+    )?;
+    dict.set_item("vdos", crate::helpers::vec_to_array1(py, res.vdos))?;
+    dict.set_item("green_kubo_cm2_per_s", res.green_kubo_cm2_per_s)?;
+    Ok(dict.unbind())
+}
+
+#[pyfunction]
+fn common_neighbor_analysis<'py>(
+    py: Python<'py>,
+    atoms: &PyAtoms,
+    cutoff: f64,
+) -> PyResult<Py<pyo3::types::PyDict>> {
+    let core = atoms.to_core_cloned()?;
+    let res = fastatoms_core::analysis::cna::common_neighbor_analysis(&core, cutoff)
+        .map_err(to_py_err)?;
+    let dict = pyo3::types::PyDict::new(py);
+    let names: Vec<&str> = res.structures.iter().map(|s| s.name()).collect();
+    dict.set_item("structures", names)?;
+    dict.set_item("counts", res.counts)?;
+    dict.set_item("fractions", res.fractions)?;
+    Ok(dict.unbind())
+}
+
+#[pyfunction]
+#[pyo3(signature = (atoms, search_cutoff=None))]
+fn adaptive_cna<'py>(
+    py: Python<'py>,
+    atoms: &PyAtoms,
+    search_cutoff: Option<f64>,
+) -> PyResult<Py<pyo3::types::PyDict>> {
+    let core = atoms.to_core_cloned()?;
+    let res = fastatoms_core::analysis::cna::adaptive_cna(&core, search_cutoff)
+        .map_err(to_py_err)?;
+    let dict = pyo3::types::PyDict::new(py);
+    let names: Vec<&str> = res.structures.iter().map(|s| s.name()).collect();
+    dict.set_item("structures", names)?;
+    dict.set_item("counts", res.counts)?;
+    dict.set_item("fractions", res.fractions)?;
+    Ok(dict.unbind())
 }
 
 pub fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -555,7 +711,14 @@ pub fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
     sub.add_function(wrap_pyfunction!(surface_tension_from_pressures, &sub)?)?;
     sub.add_function(wrap_pyfunction!(surface_tension, &sub)?)?;
     sub.add_function(wrap_pyfunction!(powder_xrd, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(magnetic_neutron_diffraction, &sub)?)?;
     sub.add_function(wrap_pyfunction!(steinhardt_ql, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(msd, &sub)?)?;
+    sub.add("mean_square_displacement", sub.getattr("msd")?)?;
+    sub.add_function(wrap_pyfunction!(vacf_vdos, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(common_neighbor_analysis, &sub)?)?;
+    sub.add("cna", sub.getattr("common_neighbor_analysis")?)?;
+    sub.add_function(wrap_pyfunction!(adaptive_cna, &sub)?)?;
 
     // Re-export stress/pressure helpers inside `fastatoms.analysis` as well.
     for name in ["kinetic_stress", "total_stress", "instantaneous_pressure"] {

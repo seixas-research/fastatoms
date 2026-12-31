@@ -73,10 +73,12 @@ def test_an_explicit_path_needs_no_table():
 
 
 def test_an_untabulated_lattice_says_so():
+    # Phase 2: all 14 Setyawan-Curtarolo Bravais lattices (including TRI) are now tabulated.
     cell = fa.Cell([[3.0, 0, 0], [0.7, 4.1, 0], [0.4, 1.1, 5.3]])
     assert el.identify_bravais(cell) == el.BravaisLattice.TRI
-    with pytest.raises(fa.ElectronicError, match="TRI"):
-        el.special_points(cell)
+    pts = el.special_points(cell)
+    assert "G" in pts and "X" in pts and "R" in pts
+    assert len(el.tabulated_lattices()) == 14
     assert el.BravaisLattice.FCC in el.tabulated_lattices()
 
 

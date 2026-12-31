@@ -671,6 +671,54 @@ impl PyForcefield {
     }
 }
 
+#[pyfunction]
+#[pyo3(signature = (atoms, charges, cutoff=5.5, alpha=None, grid=None, spline_order=4))]
+fn spme_evaluate<'py>(
+    py: Python<'py>,
+    atoms: &PyAtoms,
+    charges: Vec<f64>,
+    cutoff: f64,
+    alpha: Option<f64>,
+    grid: Option<[usize; 3]>,
+    spline_order: usize,
+) -> PyResult<Py<pyo3::types::PyDict>> {
+    let core = atoms.to_core_cloned()?;
+    let n = core.size();
+    let spme = match (alpha, grid) {
+        (Some(a), Some(g)) => {
+            fastatoms_core::forcefield::spme::Spme::new(cutoff, a, g, spline_order)
+                .map_err(to_py_err)?
+        }
+        _ => {
+            let mut auto =
+                fastatoms_core::forcefield::spme::Spme::auto(&core, cutoff, 0.5).map_err(to_py_err)?;
+            if let Some(a) = alpha {
+                auto.alpha = a;
+            }
+            if let Some(g) = grid {
+                auto.grid = [
+                    g[0].max(8).next_power_of_two(),
+                    g[1].max(8).next_power_of_two(),
+                    g[2].max(8).next_power_of_two(),
+                ];
+            }
+            auto.spline_order = spline_order;
+            auto
+        }
+    };
+    let res = py.detach(|| spme.evaluate(&core, &charges)).map_err(to_py_err)?;
+    let dict = pyo3::types::PyDict::new(py);
+    dict.set_item("total_energy", res.total_energy)?;
+    dict.set_item("real_energy", res.real_energy)?;
+    dict.set_item("reciprocal_energy", res.reciprocal_energy)?;
+    dict.set_item("self_energy", res.self_energy)?;
+    dict.set_item("background_energy", res.background_energy)?;
+    dict.set_item("forces", crate::helpers::vec_to_array2(py, res.forces, n, 3)?)?;
+    dict.set_item("grid", res.grid)?;
+    dict.set_item("alpha", res.alpha)?;
+    Ok(dict.unbind())
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDistanceConstraint>()?;
     m.add_class::<PyConstraintReport>()?;
@@ -688,5 +736,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyEwald>()?;
     m.add_class::<PyEnergyBreakdown>()?;
     m.add_class::<PyForcefield>()?;
+    m.add_function(wrap_pyfunction!(spme_evaluate, m)?)?;
     Ok(())
 }

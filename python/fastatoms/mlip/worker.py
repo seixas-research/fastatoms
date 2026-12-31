@@ -43,7 +43,7 @@ import traceback
 MAGIC_HELLO = b"FAMH"
 MAGIC_REQUEST = b"FAMR"
 MAGIC_REPLY = b"FAMS"
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 
 
 # ---------------------------------------------------------------------------
@@ -219,7 +219,7 @@ def serve(channel, stream, calculator) -> None:
             raise RuntimeError(f"bad request magic {magic!r}")
 
         version, natoms = struct.unpack("<ii", read_exact(stream, 8))
-        if version != PROTOCOL_VERSION:
+        if version not in (1, 2):
             raise RuntimeError(f"protocol version {version} is not supported")
         need_forces, need_stress, px, py, pz = struct.unpack("<5B", read_exact(stream, 5))
 
@@ -227,14 +227,28 @@ def serve(channel, stream, calculator) -> None:
         numbers = np.frombuffer(read_exact(stream, 8 * natoms), dtype="<i8")
         cell = np.frombuffer(read_exact(stream, 72), dtype="<f8").reshape(3, 3)
 
+        init_magmoms = None
+        if version >= 2:
+            (mm_mode,) = struct.unpack("<B", read_exact(stream, 1))
+            if mm_mode == 1:
+                init_magmoms = np.frombuffer(read_exact(stream, 8 * natoms), dtype="<f8").copy()
+            elif mm_mode == 3:
+                init_magmoms = np.frombuffer(
+                    read_exact(stream, 24 * natoms), dtype="<f8"
+                ).reshape(natoms, 3).copy()
+
         try:
             atoms = Atoms(numbers=numbers, positions=positions, cell=cell,
                           pbc=(bool(px), bool(py), bool(pz)))
+            if init_magmoms is not None:
+                atoms.set_initial_magnetic_moments(init_magmoms)
             atoms.calc = calculator
 
             energy = float(atoms.get_potential_energy())
             forces = None
             stress = None
+            out_magmoms = None
+            out_mm_mode = 0
             if need_forces:
                 forces = np.ascontiguousarray(atoms.get_forces(), dtype="<f8")
             if need_stress and atoms.cell.rank == 3:
@@ -243,15 +257,30 @@ def serve(channel, stream, calculator) -> None:
                 if raw.shape == (3, 3):
                     raw = full_3x3_to_voigt_6_stress(raw)
                 stress = np.ascontiguousarray(raw, dtype="<f8")
+            if version >= 2:
+                res_dict = getattr(calculator, "results", None)
+                if isinstance(res_dict, dict) and "magmoms" in res_dict and res_dict["magmoms"] is not None:
+                    mm_arr = np.ascontiguousarray(res_dict["magmoms"], dtype="<f8")
+                    if mm_arr.shape == (natoms,):
+                        out_magmoms = mm_arr
+                        out_mm_mode = 1
+                    elif mm_arr.shape == (natoms, 3):
+                        out_magmoms = mm_arr
+                        out_mm_mode = 3
 
             reply = bytearray(MAGIC_REPLY)
             reply += struct.pack("<i", 0)
-            reply += struct.pack("<2B", forces is not None, stress is not None)
+            if version >= 2:
+                reply += struct.pack("<3B", forces is not None, stress is not None, out_mm_mode)
+            else:
+                reply += struct.pack("<2B", forces is not None, stress is not None)
             reply += struct.pack("<d", energy)
             if forces is not None:
                 reply += forces.tobytes()
             if stress is not None:
                 reply += stress.tobytes()
+            if out_magmoms is not None:
+                reply += out_magmoms.tobytes()
             channel.write(bytes(reply))
         except Exception:  # noqa: BLE001 - any failure is reported, not fatal
             message = traceback.format_exc().encode("utf-8", "replace")[-8192:]

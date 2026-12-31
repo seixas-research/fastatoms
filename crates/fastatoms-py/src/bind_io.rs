@@ -1152,7 +1152,8 @@ impl PyExtxyzReader {
         self.at(index)
     }
 
-    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+    fn __iter__(mut slf: PyRefMut<'_, Self>) -> PyRefMut<'_, Self> {
+        slf.inner.rewind();
         slf
     }
 
@@ -1262,6 +1263,77 @@ fn validate_workflow_yaml(text: &str) -> PyResult<String> {
     schema.to_yaml_string().map_err(to_py_err)
 }
 
+#[pyfunction]
+#[pyo3(signature = (path, atoms, vectors=None, vector_name="vectors"))]
+fn write_vtu(
+    path: &str,
+    atoms: &PyAtoms,
+    vectors: Option<&Bound<'_, PyAny>>,
+    vector_name: &str,
+) -> PyResult<()> {
+    let core = atoms.to_core_cloned()?;
+    let n = core.size();
+    let vec_buf: Vec<fastatoms_core::core::vec3::Vec3> = if let Some(v_obj) = vectors.filter(|o| !o.is_none()) {
+        let flat = crate::helpers::as_flat_doubles(v_obj, n, 3, "vectors")?;
+        flat.chunks_exact(3)
+            .map(|c| fastatoms_core::core::vec3::Vec3::new(c[0], c[1], c[2]))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let extra: Vec<(&str, &[fastatoms_core::core::vec3::Vec3])> = if !vec_buf.is_empty() {
+        vec![(vector_name, vec_buf.as_slice())]
+    } else {
+        Vec::new()
+    };
+    fastatoms_core::io::viz_export::write_structure_vtu(std::path::Path::new(path), &core, &extra)
+        .map_err(to_py_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (path, atoms, values, grid_shape, origin=[0.0, 0.0, 0.0], comment="FastAtoms volumetric grid"))]
+fn write_cube(
+    path: &str,
+    atoms: &PyAtoms,
+    values: &Bound<'_, PyAny>,
+    grid_shape: [usize; 3],
+    origin: [f64; 3],
+    comment: &str,
+) -> PyResult<()> {
+    let core = atoms.to_core_cloned()?;
+    let flat = crate::helpers::as_doubles_vec(values, "values")?;
+    let orig = fastatoms_core::core::vec3::Vec3::new(origin[0], origin[1], origin[2]);
+    fastatoms_core::io::viz_export::write_cube(
+        std::path::Path::new(path),
+        &core,
+        &flat,
+        grid_shape,
+        orig,
+        comment,
+    )
+    .map_err(to_py_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (path, bands, cell, grid, spin=0))]
+fn write_bxsf(
+    path: &str,
+    bands: &crate::bind_electronic::PyBandStructure,
+    cell: &Bound<'_, PyAny>,
+    grid: [usize; 3],
+    spin: usize,
+) -> PyResult<()> {
+    let c = crate::bind_cell::cell_from_object(cell)?;
+    fastatoms_core::io::viz_export::write_bxsf(
+        std::path::Path::new(path),
+        &bands.inner,
+        &c,
+        grid,
+        spin,
+    )
+    .map_err(to_py_err)
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTask>()?;
     m.add_class::<PyCalculatorParameters>()?;
@@ -1295,5 +1367,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(atoms_from_dict, m)?)?;
     m.add_function(wrap_pyfunction!(simulation_from_dict, m)?)?;
     m.add_function(wrap_pyfunction!(validate_workflow_yaml, m)?)?;
+    m.add_function(wrap_pyfunction!(write_vtu, m)?)?;
+    m.add_function(wrap_pyfunction!(write_cube, m)?)?;
+    m.add_function(wrap_pyfunction!(write_bxsf, m)?)?;
     Ok(())
 }

@@ -157,8 +157,9 @@ def test_electronic_transport_and_analysis_diffraction_and_symmetry_exports():
     assert len(xrd["two_theta_deg"]) > 0
     assert np.max(xrd["intensities"]) == pytest.approx(100.0)
 
-    q6 = fa.analysis.steinhardt_ql(fcc, l=6, cutoff=4.2)
-    assert len(q6) == 4
+    fcc_super = fcc.repeat(2, 2, 2)
+    q6 = fa.analysis.steinhardt_ql(fcc_super, l=6, cutoff=4.2)
+    assert len(q6) == 32
     np.testing.assert_allclose(q6, 0.5745, atol=1e-3)
 
     # Stress helpers in fastatoms.analysis & symmetry search in fastatoms.symmetry

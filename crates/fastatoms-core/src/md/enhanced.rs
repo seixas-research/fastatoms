@@ -11,10 +11,32 @@
 
 use std::f64::consts::{PI, TAU};
 
+use rand_distr::{Distribution, StandardNormal};
+use rand_mt::Mt64;
+
 use crate::core::atoms::Atoms;
 use crate::core::units;
 use crate::core::vec3::Vec3;
 use crate::error::{FastAtomsError, Result};
+
+#[inline]
+fn log_sum_exp(values: &[f64]) -> f64 {
+    let max_v = values
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(f64::NEG_INFINITY, f64::max);
+    if !max_v.is_finite() {
+        return f64::NEG_INFINITY;
+    }
+    let sum: f64 = values
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .map(|v| (v - max_v).exp())
+        .sum();
+    max_v + sum.ln()
+}
 
 const KB_EV_PER_K: f64 = 8.617_333_262_145e-5;
 /// Reduced Planck constant `ħ` in `eV · fs`.
@@ -202,10 +224,10 @@ pub fn wham_1d(
     let ds = (s_max - s_min) / bins as f64;
     let centers: Vec<f64> = (0..bins).map(|b| s_min + (b as f64 + 0.5) * ds).collect();
 
-    let mut total_hist = vec![0.0; bins];
-    let mut counts = Vec::with_capacity(windows.len());
+    let mut total_hist = vec![0.0_f64; bins];
+    let mut counts: Vec<f64> = Vec::with_capacity(windows.len());
     for (_, samples) in windows {
-        let mut n_win = 0.0;
+        let mut n_win = 0.0_f64;
         for &s in *samples {
             if s >= s_min && s <= s_max {
                 let b = (((s - s_min) / ds).floor() as usize).min(bins - 1);
@@ -217,35 +239,45 @@ pub fn wham_1d(
     }
 
     let mut f_win = vec![0.0; windows.len()];
-    let mut prob = vec![0.0; bins];
+    let mut log_prob = vec![f64::NEG_INFINITY; bins];
+    let mut terms = Vec::with_capacity(windows.len().max(bins));
 
+    // Numerically stable log-sum-exp WHAM iteration (immune to exp() overflow/underflow).
     for _ in 0..max_iters {
         let mut max_df = 0.0f64;
         for b in 0..bins {
-            let s = centers[b];
-            let mut denom = 0.0;
-            for (wi, (bias, _)) in windows.iter().enumerate() {
-                let u = 0.5 * bias.spring_k * (s - bias.target).powi(2);
-                denom += counts[wi] * (beta * (f_win[wi] - u)).exp();
+            if total_hist[b] <= 0.0 {
+                log_prob[b] = f64::NEG_INFINITY;
+                continue;
             }
-            prob[b] = if denom > 0.0 {
-                total_hist[b] / denom
+            let s = centers[b];
+            terms.clear();
+            for (wi, (bias, _)) in windows.iter().enumerate() {
+                if counts[wi] > 0.0 {
+                    let u = 0.5 * bias.spring_k * (s - bias.target).powi(2);
+                    terms.push(counts[wi].ln() + beta * (f_win[wi] - u));
+                }
+            }
+            let log_denom = log_sum_exp(&terms);
+            log_prob[b] = if log_denom.is_finite() {
+                total_hist[b].ln() - log_denom
             } else {
-                0.0
+                f64::NEG_INFINITY
             };
         }
 
         let mut f_new = vec![0.0; windows.len()];
         for (wi, (bias, _)) in windows.iter().enumerate() {
-            let mut sum = 0.0;
+            terms.clear();
             for b in 0..bins {
-                if prob[b] > 0.0 {
+                if log_prob[b].is_finite() {
                     let s = centers[b];
                     let u = 0.5 * bias.spring_k * (s - bias.target).powi(2);
-                    sum += prob[b] * (-beta * u).exp();
+                    terms.push(log_prob[b] - beta * u);
                 }
             }
-            f_new[wi] = if sum > 0.0 { -sum.ln() / beta } else { 0.0 };
+            let lse = log_sum_exp(&terms);
+            f_new[wi] = if lse.is_finite() { -lse / beta } else { 0.0 };
         }
         let shift = f_new[0];
         for v in &mut f_new {
@@ -260,12 +292,16 @@ pub fn wham_1d(
         }
     }
 
-    let p_max = prob.iter().copied().fold(0.0f64, f64::max);
-    let fes: Vec<f64> = prob
+    let max_log_p = log_prob
         .iter()
-        .map(|&p| {
-            if p > 0.0 && p_max > 0.0 {
-                -(p / p_max).ln() / beta
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(f64::NEG_INFINITY, f64::max);
+    let fes: Vec<f64> = log_prob
+        .iter()
+        .map(|&lp| {
+            if lp.is_finite() && max_log_p.is_finite() {
+                -(lp - max_log_p) / beta
             } else {
                 f64::INFINITY
             }
@@ -527,10 +563,37 @@ impl RingPolymer {
         1.5 * n * p * KB_EV_PER_K * self.config.temperature_k - self.spring_energy_ev()
     }
 
-    /// Advance the ring polymer by one full B-O-B step using exact free-ring-polymer
-    /// normal-mode propagation for the harmonic bead springs and the supplied
-    /// physical forces `forces_per_bead` (length `P`, each `3 * nat` in `eV/Å`).
-    pub fn step_with_forces(&mut self, forces_per_bead: &[Vec<f64>]) -> Result<()> {
+    /// Centroid-virial quantum kinetic energy estimator (Herman-Bruskin-Berne 1982)
+    /// in eV: `K_cv = (3 N / 2) k_B T - (1 / (2 P)) Σ_{k,i} (r_{k,i} - r̄_i) · F_{k,i}`.
+    /// Unlike `primitive_kinetic_energy_ev`, its statistical variance does NOT grow with `P`.
+    pub fn centroid_virial_kinetic_energy_ev(
+        &self,
+        forces_per_bead: &[Vec<f64>],
+    ) -> Result<f64> {
+        let p = self.config.n_beads;
+        if forces_per_bead.len() != p {
+            return Err(FastAtomsError::input(
+                "pimd: forces_per_bead length must equal n_beads",
+            ));
+        }
+        let nat = self.beads[0].size();
+        let centroid = self.centroid_positions();
+        let mut virial = 0.0;
+        for k in 0..p {
+            let pos = self.beads[k].positions();
+            let f = &forces_per_bead[k];
+            for idx in 0..(3 * nat) {
+                virial += (pos[idx] - centroid[idx]) * f[idx];
+            }
+        }
+        Ok(1.5 * (nat as f64) * KB_EV_PER_K * self.config.temperature_k
+            - 0.5 * virial / (p as f64))
+    }
+
+    /// Apply a physical-force half-kick (`dt / 2`) using the scaled ring-polymer
+    /// Hamiltonian `H = H_P / P` (so physical forces are scaled by `1 / P` to
+    /// match `ω_eff = sqrt(P) k_B T / ħ` at temperature `T`).
+    pub fn half_kick(&mut self, forces_per_bead: &[Vec<f64>]) -> Result<()> {
         let p = self.config.n_beads;
         if forces_per_bead.len() != p {
             return Err(FastAtomsError::input(
@@ -539,105 +602,217 @@ impl RingPolymer {
         }
         let nat = self.beads[0].size();
         let masses = self.beads[0].masses().to_vec();
-        let dt = self.config.timestep_fs * units::fs;
-        let half_dt = 0.5 * dt;
-        let omega_int = self.omega_p_inv_fs / units::fs;
-
-        // 1. Half-kick from physical forces
+        let half_dt = 0.5 * self.config.timestep_fs * units::fs;
+        let inv_p = 1.0 / (p as f64);
         for k in 0..p {
             let f = &forces_per_bead[k];
             let v = &mut self.velocities[k];
             for i in 0..nat {
-                let inv_m = half_dt / masses[i];
+                let scale = half_dt * inv_p / masses[i];
                 for a in 0..3 {
-                    v[3 * i + a] += f[3 * i + a] * inv_m;
+                    v[3 * i + a] += f[3 * i + a] * scale;
                 }
             }
         }
+        Ok(())
+    }
 
-        // 2. Exact free ring-polymer normal-mode propagation
+    /// Exact free-ring-polymer normal-mode propagation for one full step `dt`.
+    pub fn propagate_free_ring_polymer(&mut self) {
+        let p = self.config.n_beads;
+        let nat = self.beads[0].size();
+        let dt = self.config.timestep_fs * units::fs;
+        let omega_int = self.omega_p_inv_fs / units::fs;
+
         if p == 1 {
             let pos = self.beads[0].positions_mut();
             let v = &self.velocities[0];
             for k in 0..pos.len() {
                 pos[k] += v[k] * dt;
             }
-        } else {
-            let inv_sqrt_p = 1.0 / (p as f64).sqrt();
-            let mut q_re = vec![0.0; p];
-            let mut q_im = vec![0.0; p];
-            let mut p_re = vec![0.0; p];
-            let mut p_im = vec![0.0; p];
+            return;
+        }
 
-            for coord in 0..(3 * nat) {
-                // Forward real DFT across P beads
-                for m in 0..p {
-                    let mut sr = 0.0;
-                    let mut si = 0.0;
-                    let mut vr = 0.0;
-                    let mut vi = 0.0;
-                    for k in 0..p {
-                        let ang = TAU * (m * k) as f64 / p as f64;
-                        let (sn, cs) = ang.sin_cos();
-                        let rk = self.beads[k].positions()[coord];
-                        let vk = self.velocities[k][coord];
-                        sr += rk * cs;
-                        si -= rk * sn;
-                        vr += vk * cs;
-                        vi -= vk * sn;
-                    }
-                    q_re[m] = sr * inv_sqrt_p;
-                    q_im[m] = si * inv_sqrt_p;
-                    p_re[m] = vr * inv_sqrt_p;
-                    p_im[m] = vi * inv_sqrt_p;
-                }
+        let inv_sqrt_p = 1.0 / (p as f64).sqrt();
+        let mut q_re = vec![0.0; p];
+        let mut q_im = vec![0.0; p];
+        let mut p_re = vec![0.0; p];
+        let mut p_im = vec![0.0; p];
 
-                // Exact harmonic evolution per normal mode
-                for m in 0..p {
-                    let w_m = 2.0 * omega_int * (PI * m as f64 / p as f64).sin();
-                    if w_m.abs() < 1e-12 {
-                        q_re[m] += p_re[m] * dt;
-                        q_im[m] += p_im[m] * dt;
-                    } else {
-                        let (sn, cs) = (w_m * dt).sin_cos();
-                        let q0r = q_re[m];
-                        let q0i = q_im[m];
-                        let v0r = p_re[m];
-                        let v0i = p_im[m];
-                        q_re[m] = q0r * cs + (v0r / w_m) * sn;
-                        q_im[m] = q0i * cs + (v0i / w_m) * sn;
-                        p_re[m] = -q0r * w_m * sn + v0r * cs;
-                        p_im[m] = -q0i * w_m * sn + v0i * cs;
-                    }
-                }
-
-                // Inverse DFT back to bead space
+        for coord in 0..(3 * nat) {
+            for m in 0..p {
+                let mut sr = 0.0;
+                let mut si = 0.0;
+                let mut vr = 0.0;
+                let mut vi = 0.0;
                 for k in 0..p {
-                    let mut rk = 0.0;
-                    let mut vk = 0.0;
-                    for m in 0..p {
-                        let ang = TAU * (m * k) as f64 / p as f64;
-                        let (sn, cs) = ang.sin_cos();
-                        rk += q_re[m] * cs - q_im[m] * sn;
-                        vk += p_re[m] * cs - p_im[m] * sn;
-                    }
-                    self.beads[k].positions_mut()[coord] = rk * inv_sqrt_p;
-                    self.velocities[k][coord] = vk * inv_sqrt_p;
+                    let ang = TAU * (m * k) as f64 / p as f64;
+                    let (sn, cs) = ang.sin_cos();
+                    let rk = self.beads[k].positions()[coord];
+                    let vk = self.velocities[k][coord];
+                    sr += rk * cs;
+                    si -= rk * sn;
+                    vr += vk * cs;
+                    vi -= vk * sn;
                 }
+                q_re[m] = sr * inv_sqrt_p;
+                q_im[m] = si * inv_sqrt_p;
+                p_re[m] = vr * inv_sqrt_p;
+                p_im[m] = vi * inv_sqrt_p;
             }
-        }
 
-        // 3. Second half-kick from physical forces
-        for k in 0..p {
-            let f = &forces_per_bead[k];
-            let v = &mut self.velocities[k];
-            for i in 0..nat {
-                let inv_m = half_dt / masses[i];
-                for a in 0..3 {
-                    v[3 * i + a] += f[3 * i + a] * inv_m;
+            for m in 0..p {
+                let w_m = 2.0 * omega_int * (PI * m as f64 / p as f64).sin();
+                if w_m.abs() < 1e-12 {
+                    q_re[m] += p_re[m] * dt;
+                    q_im[m] += p_im[m] * dt;
+                } else {
+                    let (sn, cs) = (w_m * dt).sin_cos();
+                    let q0r = q_re[m];
+                    let q0i = q_im[m];
+                    let v0r = p_re[m];
+                    let v0i = p_im[m];
+                    q_re[m] = q0r * cs + (v0r / w_m) * sn;
+                    q_im[m] = q0i * cs + (v0i / w_m) * sn;
+                    p_re[m] = -q0r * w_m * sn + v0r * cs;
+                    p_im[m] = -q0i * w_m * sn + v0i * cs;
                 }
             }
+
+            for k in 0..p {
+                let mut rk = 0.0;
+                let mut vk = 0.0;
+                for m in 0..p {
+                    let ang = TAU * (m * k) as f64 / p as f64;
+                    let (sn, cs) = ang.sin_cos();
+                    rk += q_re[m] * cs - q_im[m] * sn;
+                    vk += p_re[m] * cs - p_im[m] * sn;
+                }
+                self.beads[k].positions_mut()[coord] = rk * inv_sqrt_p;
+                self.velocities[k][coord] = vk * inv_sqrt_p;
+            }
         }
+    }
+
+    /// Apply a half-step (`dt / 2`) PILE-L normal-mode Langevin thermostat
+    /// (Ceriotti et al. 2010 JCP 133, 124104): critical damping `γ_m = 2 ω_m`
+    /// on internal ring-polymer modes `m >= 1` and `γ_0 = 1 / tau_centroid_fs`
+    /// on the centroid mode `m = 0`.
+    pub fn apply_pile_l(&mut self, tau_centroid_fs: f64, rng: &mut Mt64) -> Result<()> {
+        if !(tau_centroid_fs > 0.0) {
+            return Err(FastAtomsError::input("pimd: tau_centroid_fs must be positive"));
+        }
+        let p = self.config.n_beads;
+        let nat = self.beads[0].size();
+        let masses = self.beads[0].masses().to_vec();
+        let half_dt = 0.5 * self.config.timestep_fs * units::fs;
+        let kt = KB_EV_PER_K * self.config.temperature_k;
+        let omega_int = self.omega_p_inv_fs / units::fs;
+        let gamma_0 = 1.0 / (tau_centroid_fs * units::fs);
+
+        let inv_sqrt_p = 1.0 / (p as f64).sqrt();
+        let mut v_re = vec![0.0; p];
+        let mut v_im = vec![0.0; p];
+
+        for coord in 0..(3 * nat) {
+            let mass = masses[coord / 3];
+            let sigma_v = (kt / mass).sqrt();
+            // Forward DFT of velocities
+            for m in 0..p {
+                let mut vr = 0.0;
+                let mut vi = 0.0;
+                for k in 0..p {
+                    let ang = TAU * (m * k) as f64 / p as f64;
+                    let (sn, cs) = ang.sin_cos();
+                    let vk = self.velocities[k][coord];
+                    vr += vk * cs;
+                    vi -= vk * sn;
+                }
+                v_re[m] = vr * inv_sqrt_p;
+                v_im[m] = vi * inv_sqrt_p;
+            }
+
+            // OU thermostat in normal-mode space respecting conjugate symmetry v_{P-m} = v_m*
+            for m in 0..=(p / 2) {
+                let w_m = 2.0 * omega_int * (PI * m as f64 / p as f64).sin();
+                let gamma = if m == 0 { gamma_0 } else { 2.0 * w_m };
+                let c1 = (-gamma * half_dt).exp();
+                let c2 = (1.0 - c1 * c1).max(0.0).sqrt();
+                let is_real_mode = m == 0 || (p % 2 == 0 && m == p / 2);
+                if is_real_mode {
+                    let z: f64 = StandardNormal.sample(rng);
+                    v_re[m] = c1 * v_re[m] + c2 * sigma_v * z;
+                    v_im[m] = 0.0;
+                } else {
+                    let zr: f64 = StandardNormal.sample(rng);
+                    let zi: f64 = StandardNormal.sample(rng);
+                    let s_half = sigma_v * std::f64::consts::FRAC_1_SQRT_2;
+                    v_re[m] = c1 * v_re[m] + c2 * s_half * zr;
+                    v_im[m] = c1 * v_im[m] + c2 * s_half * zi;
+                    v_re[p - m] = v_re[m];
+                    v_im[p - m] = -v_im[m];
+                }
+            }
+
+            // Inverse DFT back to bead velocities
+            for k in 0..p {
+                let mut vk = 0.0;
+                for m in 0..p {
+                    let ang = TAU * (m * k) as f64 / p as f64;
+                    let (sn, cs) = ang.sin_cos();
+                    vk += v_re[m] * cs - v_im[m] * sn;
+                }
+                self.velocities[k][coord] = vk * inv_sqrt_p;
+            }
+        }
+        Ok(())
+    }
+
+    /// Perform one full symmetric O-B-A-B-O PIMD step with fresh force
+    /// evaluation after the free ring-polymer drift.
+    pub fn step_with_evaluator<F>(
+        &mut self,
+        forces_before: &[Vec<f64>],
+        mut eval_forces: F,
+        pile_tau_fs: Option<f64>,
+        rng: Option<&mut Mt64>,
+    ) -> Result<Vec<Vec<f64>>>
+    where
+        F: FnMut(&[Atoms]) -> Result<Vec<Vec<f64>>>,
+    {
+        let mut fallback_rng;
+        let mut rng_opt = rng;
+        if let Some(tau) = pile_tau_fs {
+            let r = match rng_opt.as_deref_mut() {
+                Some(r) => r,
+                None => {
+                    fallback_rng = Mt64::new(42);
+                    &mut fallback_rng
+                }
+            };
+            self.apply_pile_l(tau, r)?;
+            self.half_kick(forces_before)?;
+            self.propagate_free_ring_polymer();
+            let forces_after = eval_forces(&self.beads)?;
+            self.half_kick(&forces_after)?;
+            self.apply_pile_l(tau, r)?;
+            return Ok(forces_after);
+        }
+        self.half_kick(forces_before)?;
+        self.propagate_free_ring_polymer();
+        let forces_after = eval_forces(&self.beads)?;
+        self.half_kick(&forces_after)?;
+        Ok(forces_after)
+    }
+
+    /// Advance the ring polymer by one step using the supplied physical forces
+    /// (retained for backward compatibility; prefer `step_with_evaluator` or
+    /// `half_kick` + `propagate_free_ring_polymer` + re-evaluate + `half_kick`
+    /// for energy-conserving integration).
+    pub fn step_with_forces(&mut self, forces_per_bead: &[Vec<f64>]) -> Result<()> {
+        self.half_kick(forces_per_bead)?;
+        self.propagate_free_ring_polymer();
+        self.half_kick(forces_per_bead)?;
         Ok(())
     }
 }

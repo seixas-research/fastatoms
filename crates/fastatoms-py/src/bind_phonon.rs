@@ -13,19 +13,20 @@ use fastatoms_core::core::vec3::Vec3;
 use fastatoms_core::error::FastAtomsError;
 use fastatoms_core::io::parameters::PhononParameters;
 use fastatoms_core::phonon::{
-    amplitude_sweep as core_amplitude_sweep, build_fc3_from_calculator, compute_cumulative_kappa,
-    compute_dos, compute_dos_tetrahedron, compute_group_velocities, compute_kappa_rta,
-    compute_kappa_wigner, compute_mode_gruneisen, compute_rta_from_rates,
-    compute_thermal_properties, compute_velocity_matrix, compute_wigner_from_rates,
-    enforce_rotational_invariance as core_enforce_rotational,
+    amplitude_sweep as core_amplitude_sweep, build_fc3_from_calculator_symmetric,
+    compute_cumulative_kappa, compute_dos, compute_dos_tetrahedron, compute_group_velocities,
+    compute_kappa_lbte, compute_kappa_rta, compute_kappa_wigner, compute_mode_gruneisen,
+    compute_rta_from_rates, compute_thermal_properties, compute_velocity_matrix,
+    compute_wigner_from_rates, enforce_rotational_invariance as core_enforce_rotational,
     find_symmetry as core_find_symmetry, fit_eos,
     lattice_point_group as core_lattice_point_group, make_phonons as core_make_phonons,
     make_phonons_from_simulation, make_phonons_from_spec, make_supercell as core_make_supercell,
     make_supercell_diagonal, modulate_mode as core_modulate_mode,
     site_symmetry as core_site_symmetry, write_force_constants, write_force_constants_binary,
-    CumulativeAxis, Displacement, EosModel, ForceConstants, ModulationMode, PhononDosOptions,
-    PhononMesh, PhononModes, PhononSmearing, Phonons, RelativeVectors, RotationalMethod,
-    ScatteringConfig, SparseFC3, SupercellMap, SymmetryDataset, SymmetryOperation,
+    CumulativeAxis, Displacement, EosModel, ForceConstants, LbteConfig, ModulationMode,
+    PhononDosOptions, PhononMesh, PhononModes, PhononSmearing, Phonons, RelativeVectors,
+    RotationalMethod, ScatteringConfig, SparseFC3, SupercellMap, SymmetryDataset,
+    SymmetryOperation,
 };
 
 use crate::bind_atoms::{coerce_calculator, PyAtoms};
@@ -1040,10 +1041,12 @@ impl PyPhonons {
             cutoff_thz,
         };
         let is_wigner = method.eq_ignore_ascii_case("wigner");
+        let is_lbte = method.eq_ignore_ascii_case("lbte") || method.eq_ignore_ascii_case("iterative");
         let temps = temperatures_k.clone();
 
         enum KappaOut {
             Wigner(usize, fastatoms_core::phonon::anharmonic::WignerConductivityResult),
+            Lbte(usize, fastatoms_core::phonon::anharmonic::LbteConductivityResult),
             Rta(usize, fastatoms_core::phonon::anharmonic::ThermalConductivityResult),
         }
 
@@ -1054,14 +1057,24 @@ impl PyPhonons {
             let guard = ph_arc.lock().map_err(|_| {
                 fastatoms_core::error::FastAtomsError::runtime("phonons mutex poisoned")
             })?;
-            let mut fc3: SparseFC3 =
-                build_fc3_from_calculator(guard.supercell(), &mut *calc_guard, displacement, cutoff_val)?;
+            let sym_tol = guard.symmetry_tolerance().unwrap_or(1e-4);
+            let mut fc3: SparseFC3 = build_fc3_from_calculator_symmetric(
+                guard.supercell(),
+                &mut *calc_guard,
+                displacement,
+                cutoff_val,
+                sym_tol,
+            )?;
             fc3.symmetrize_permutations();
             fc3.apply_acoustic_sum_rule();
             let nblocks = fc3.len();
             if is_wigner {
                 let res = compute_kappa_wigner(&guard, &fc3, mesh, &temps, &cfg)?;
                 Ok(KappaOut::Wigner(nblocks, res))
+            } else if is_lbte {
+                let res =
+                    compute_kappa_lbte(&guard, &fc3, mesh, &temps, &cfg, &LbteConfig::default())?;
+                Ok(KappaOut::Lbte(nblocks, res))
             } else {
                 let res = compute_kappa_rta(&guard, &fc3, mesh, &temps, &cfg)?;
                 Ok(KappaOut::Rta(nblocks, res))
@@ -1099,6 +1112,29 @@ impl PyPhonons {
                         .map(|m| mat3_to_array(py, m))
                         .collect::<Vec<_>>(),
                 )?;
+                return Ok(dict.unbind());
+            }
+            KappaOut::Lbte(nblocks, res) => {
+                dict.set_item("fc3_blocks", nblocks)?;
+                dict.set_item("temperatures_k", vec_to_array1(py, res.temperatures_k))?;
+                dict.set_item("kappa_rta_avg", vec_to_array1(py, res.kappa_rta_avg))?;
+                dict.set_item("kappa_lbte_avg", vec_to_array1(py, res.kappa_lbte_avg.clone()))?;
+                dict.set_item("kappa_avg", vec_to_array1(py, res.kappa_lbte_avg))?;
+                dict.set_item(
+                    "kappa_rta_tensor",
+                    res.kappa_rta_tensor
+                        .iter()
+                        .map(|m| mat3_to_array(py, m))
+                        .collect::<Vec<_>>(),
+                )?;
+                dict.set_item(
+                    "kappa_lbte_tensor",
+                    res.kappa_lbte_tensor
+                        .iter()
+                        .map(|m| mat3_to_array(py, m))
+                        .collect::<Vec<_>>(),
+                )?;
+                dict.set_item("iterations", res.iterations)?;
                 return Ok(dict.unbind());
             }
             KappaOut::Rta(nblocks, res) => {
@@ -1139,6 +1175,306 @@ impl PyPhonons {
     fn set_nac(&self, nac: Option<&PyNacParameters>) -> PyResult<()> {
         self.lock()?.set_nac(nac.map(|n| n.inner.clone()));
         Ok(())
+    }
+
+    #[pyo3(signature = (q, band, supercell=[1, 1, 1], amplitude=0.25))]
+    fn mode_vectors<'py>(
+        &self,
+        py: Python<'py>,
+        q: &Bound<'_, PyAny>,
+        band: usize,
+        supercell: [usize; 3],
+        amplitude: f64,
+    ) -> PyResult<Py<PyDict>> {
+        let qpt = to_qpoint(q)?;
+        let mv = {
+            let guard = self.lock()?;
+            fastatoms_core::phonon::viz::compute_mode_vectors(
+                &guard, qpt, band, supercell, amplitude,
+            )
+            .map_err(to_py_err)?
+        };
+        let n = mv.supercell.size();
+        let mut re_flat = Vec::with_capacity(3 * n);
+        let mut im_flat = Vec::with_capacity(3 * n);
+        for (r, i) in mv.re_vectors.iter().zip(mv.im_vectors.iter()) {
+            re_flat.extend_from_slice(&[r.x, r.y, r.z]);
+            im_flat.extend_from_slice(&[i.x, i.y, i.z]);
+        }
+        let dict = PyDict::new(py);
+        dict.set_item("supercell", PyAtoms::from_core(mv.supercell))?;
+        dict.set_item("qpoint", vec3_to_array(py, mv.q_frac))?;
+        dict.set_item("band", mv.band_index)?;
+        dict.set_item("frequency_thz", mv.frequency_thz)?;
+        dict.set_item("frequency_cm1", mv.frequency_cm1)?;
+        dict.set_item("frequency_mev", mv.frequency_mev)?;
+        dict.set_item("re_vectors", vec_to_array2(py, re_flat, n, 3)?)?;
+        dict.set_item("im_vectors", vec_to_array2(py, im_flat, n, 3)?)?;
+        dict.set_item("chirality_hbar", vec3_to_array(py, mv.chirality_hbar))?;
+        Ok(dict.unbind())
+    }
+
+    #[pyo3(signature = (q, band, supercell=[1, 1, 1], amplitude=0.25, n_frames=24))]
+    fn mode_animation(
+        &self,
+        q: &Bound<'_, PyAny>,
+        band: usize,
+        supercell: [usize; 3],
+        amplitude: f64,
+        n_frames: usize,
+    ) -> PyResult<Vec<PyAtoms>> {
+        let qpt = to_qpoint(q)?;
+        let anim = {
+            let guard = self.lock()?;
+            fastatoms_core::phonon::viz::build_mode_animation(
+                &guard, qpt, band, supercell, amplitude, n_frames,
+            )
+            .map_err(to_py_err)?
+        };
+        Ok(anim.frames.into_iter().map(PyAtoms::from_core).collect())
+    }
+
+    #[pyo3(signature = (path, q, band, supercell=[1, 1, 1], amplitude=0.25, n_frames=24))]
+    fn write_mode_axsf(
+        &self,
+        path: &str,
+        q: &Bound<'_, PyAny>,
+        band: usize,
+        supercell: [usize; 3],
+        amplitude: f64,
+        n_frames: usize,
+    ) -> PyResult<()> {
+        let qpt = to_qpoint(q)?;
+        let guard = self.lock()?;
+        let anim = fastatoms_core::phonon::viz::build_mode_animation(
+            &guard, qpt, band, supercell, amplitude, n_frames,
+        )
+        .map_err(to_py_err)?;
+        fastatoms_core::phonon::viz::write_axsf(std::path::Path::new(path), &anim)
+            .map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (path, q, band, supercell=[1, 1, 1], amplitude=0.25, n_frames=24))]
+    fn write_mode_extxyz(
+        &self,
+        path: &str,
+        q: &Bound<'_, PyAny>,
+        band: usize,
+        supercell: [usize; 3],
+        amplitude: f64,
+        n_frames: usize,
+    ) -> PyResult<()> {
+        let qpt = to_qpoint(q)?;
+        let guard = self.lock()?;
+        let anim = fastatoms_core::phonon::viz::build_mode_animation(
+            &guard, qpt, band, supercell, amplitude, n_frames,
+        )
+        .map_err(to_py_err)?;
+        fastatoms_core::phonon::viz::write_mode_extxyz(std::path::Path::new(path), &anim)
+            .map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (path, q=None))]
+    fn write_mode_molden(&self, path: &str, q: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+        let qpt = match q {
+            Some(obj) if !obj.is_none() => to_qpoint(obj)?,
+            _ => Vec3::default(),
+        };
+        let guard = self.lock()?;
+        fastatoms_core::phonon::viz::write_molden(std::path::Path::new(path), &guard, qpt)
+            .map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (path, q=None))]
+    fn write_mode_vsim(&self, path: &str, q: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+        let qpt = match q {
+            Some(obj) if !obj.is_none() => to_qpoint(obj)?,
+            _ => Vec3::default(),
+        };
+        let guard = self.lock()?;
+        fastatoms_core::phonon::viz::write_vsim_ascii(std::path::Path::new(path), &guard, qpt)
+            .map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (path, q, band, supercell=[1, 1, 1], amplitude=0.25))]
+    fn write_mode_vtu(
+        &self,
+        path: &str,
+        q: &Bound<'_, PyAny>,
+        band: usize,
+        supercell: [usize; 3],
+        amplitude: f64,
+    ) -> PyResult<()> {
+        let qpt = to_qpoint(q)?;
+        let guard = self.lock()?;
+        let mv = fastatoms_core::phonon::viz::compute_mode_vectors(
+            &guard, qpt, band, supercell, amplitude,
+        )
+        .map_err(to_py_err)?;
+        fastatoms_core::io::viz_export::write_structure_vtu(
+            std::path::Path::new(path),
+            &mv.supercell,
+            &[("mode_vec", &mv.re_vectors)],
+        )
+        .map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (qpoints, labels=None, name="FastAtoms"))]
+    fn to_phononwebsite_json(
+        &self,
+        qpoints: &Bound<'_, PyAny>,
+        labels: Option<Vec<String>>,
+        name: &str,
+    ) -> PyResult<String> {
+        let mut pts = Vec::new();
+        for item in qpoints.try_iter()? {
+            pts.push(to_qpoint(&item?)?);
+        }
+        let guard = self.lock()?;
+        fastatoms_core::phonon::viz::to_phononwebsite_json(
+            &guard,
+            &pts,
+            labels.as_deref(),
+            name,
+        )
+        .map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (qpoints, distances=None, labels=None))]
+    fn compute_fat_bands<'py>(
+        &self,
+        py: Python<'py>,
+        qpoints: &Bound<'_, PyAny>,
+        distances: Option<Vec<f64>>,
+        labels: Option<Vec<String>>,
+    ) -> PyResult<Py<PyDict>> {
+        let mut pts = Vec::new();
+        for item in qpoints.try_iter()? {
+            pts.push(to_qpoint(&item?)?);
+        }
+        let fb = {
+            let guard = self.lock()?;
+            fastatoms_core::phonon::viz::compute_fat_bands(
+                &guard,
+                &pts,
+                distances.as_deref(),
+                labels.as_deref(),
+            )
+            .map_err(to_py_err)?
+        };
+        let nq = fb.qpoints.len();
+        let nb = fb.frequencies_thz.first().map(|r| r.len()).unwrap_or(0);
+        let mut freq_flat = Vec::with_capacity(nq * nb);
+        let mut long_flat = Vec::with_capacity(nq * nb);
+        let mut cart_z_flat = Vec::with_capacity(nq * nb);
+        let mut chir_z_flat = Vec::with_capacity(nq * nb);
+        for qi in 0..nq {
+            for b in 0..nb {
+                freq_flat.push(fb.frequencies_thz[qi][b]);
+                long_flat.push(fb.longitudinal_weight[qi][b]);
+                cart_z_flat.push(fb.cartesian_weights[qi][b][2]);
+                chir_z_flat.push(fb.chirality_hbar[qi][b].z);
+            }
+        }
+        let dict = PyDict::new(py);
+        dict.set_item("distances", vec_to_array1(py, fb.distances))?;
+        dict.set_item("labels", fb.labels)?;
+        dict.set_item("frequencies_thz", vec_to_array2(py, freq_flat, nq, nb)?)?;
+        dict.set_item("longitudinal_weight", vec_to_array2(py, long_flat, nq, nb)?)?;
+        dict.set_item("out_of_plane_weight", vec_to_array2(py, cart_z_flat, nq, nb)?)?;
+        dict.set_item("chirality_z_hbar", vec_to_array2(py, chir_z_flat, nq, nb)?)?;
+        let sp_dict = PyDict::new(py);
+        for (sym, mat) in fb.species_weights {
+            let mut flat = Vec::with_capacity(nq * nb);
+            for row in mat {
+                flat.extend_from_slice(&row);
+            }
+            sp_dict.set_item(sym, vec_to_array2(py, flat, nq, nb)?)?;
+        }
+        dict.set_item("species_weights", sp_dict)?;
+        Ok(dict.unbind())
+    }
+
+    #[pyo3(signature = (mesh, temperatures_k, cutoff_thz=1e-2))]
+    fn compute_thermal_displacements<'py>(
+        &self,
+        py: Python<'py>,
+        mesh: &PyPhononMesh,
+        temperatures_k: Vec<f64>,
+        cutoff_thz: f64,
+    ) -> PyResult<Py<PyDict>> {
+        let (td, cif_block) = {
+            let guard = self.lock()?;
+            let masses = guard.unit_cell().masses();
+            let td = fastatoms_core::phonon::thermal::compute_thermal_displacements(
+                &mesh.inner,
+                &masses,
+                &temperatures_k,
+                cutoff_thz,
+            )
+            .map_err(to_py_err)?;
+            let cif = if let Some(last) = td.u_cart.last() {
+                fastatoms_core::phonon::thermal::format_cif_aniso_u(guard.unit_cell(), last)
+                    .map_err(to_py_err)?
+            } else {
+                String::new()
+            };
+            (td, cif)
+        };
+        let nt = td.temperatures_k.len();
+        let nat = td.u_iso.first().map(|r| r.len()).unwrap_or(0);
+        let mut iso_flat = Vec::with_capacity(nt * nat);
+        for row in &td.u_iso {
+            iso_flat.extend_from_slice(row);
+        }
+        let u_mats: Vec<Vec<Bound<'py, PyArray2<f64>>>> = td
+            .u_cart
+            .iter()
+            .map(|row| row.iter().map(|m| mat3_to_array(py, m)).collect())
+            .collect();
+        let dict = PyDict::new(py);
+        dict.set_item("temperatures_k", vec_to_array1(py, td.temperatures_k))?;
+        dict.set_item("u_iso", vec_to_array2(py, iso_flat, nt, nat)?)?;
+        dict.set_item("u_cart", u_mats)?;
+        dict.set_item("cif_aniso_block", cif_block)?;
+        Ok(dict.unbind())
+    }
+
+    #[pyo3(signature = (q=None, sym_tol=1e-3, deg_tol_thz=1e-2))]
+    fn analyze_irreps<'py>(
+        &self,
+        py: Python<'py>,
+        q: Option<&Bound<'_, PyAny>>,
+        sym_tol: f64,
+        deg_tol_thz: f64,
+    ) -> PyResult<Py<PyDict>> {
+        let qpt = match q {
+            Some(obj) if !obj.is_none() => to_qpoint(obj)?,
+            _ => Vec3::default(),
+        };
+        let res = {
+            let guard = self.lock()?;
+            fastatoms_core::phonon::irrep::analyze_phonon_irreps(&guard, qpt, sym_tol, deg_tol_thz)
+                .map_err(to_py_err)?
+        };
+        let dict = PyDict::new(py);
+        dict.set_item("qpoint", vec3_to_array(py, res.q_frac))?;
+        dict.set_item("point_group", res.point_group)?;
+        dict.set_item("little_group_order", res.little_group_order)?;
+        let mut modes_py = Vec::with_capacity(res.modes.len());
+        for m in res.modes {
+            let md = PyDict::new(py);
+            md.set_item("band_indices", m.band_indices)?;
+            md.set_item("frequency_thz", m.frequency_thz)?;
+            md.set_item("frequency_cm1", m.frequency_cm1)?;
+            md.set_item("degeneracy", m.degeneracy)?;
+            md.set_item("label", m.label)?;
+            md.set_item("ir_active", m.ir_active)?;
+            md.set_item("raman_active", m.raman_active)?;
+            modes_py.push(md);
+        }
+        dict.set_item("modes", modes_py)?;
+        Ok(dict.unbind())
     }
 
     fn __repr__(&self) -> PyResult<String> {

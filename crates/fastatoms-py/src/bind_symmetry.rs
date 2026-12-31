@@ -439,6 +439,428 @@ fn space_group_symbol(number: i32) -> PyResult<String> {
     core_space_group_symbol(number).map_err(to_py_err)
 }
 
+#[pyfunction]
+#[pyo3(signature = (atoms, tolerance=1e-2))]
+fn molecular_point_group<'py>(
+    py: Python<'py>,
+    atoms: &PyAtoms,
+    tolerance: f64,
+) -> PyResult<Py<pyo3::types::PyDict>> {
+    let core = atoms.to_core_cloned()?;
+    let pg = fastatoms_core::symmetry::molecular::identify_molecular_point_group(&core, tolerance)
+        .map_err(to_py_err)?;
+    let dict = pyo3::types::PyDict::new(py);
+    dict.set_item("symbol", pg.symbol)?;
+    dict.set_item("order", pg.order)?;
+    let rotor = match pg.rotor_type {
+        fastatoms_core::symmetry::molecular::RotorType::Atom => "atom",
+        fastatoms_core::symmetry::molecular::RotorType::Linear => "linear",
+        fastatoms_core::symmetry::molecular::RotorType::SphericalTop => "spherical_top",
+        fastatoms_core::symmetry::molecular::RotorType::SymmetricTop => "symmetric_top",
+        fastatoms_core::symmetry::molecular::RotorType::AsymmetricTop => "asymmetric_top",
+    };
+    dict.set_item("rotor_type", rotor)?;
+    dict.set_item("centrosymmetric", pg.has_inversion)?;
+    dict.set_item("has_inversion", pg.has_inversion)?;
+    dict.set_item("principal_order", pg.principal_order)?;
+    let is_chiral = pg.operations.iter().all(|m| m.determinant() > 0.0);
+    dict.set_item("is_chiral", is_chiral)?;
+    dict.set_item("principal_moments", vec3_to_array(py, pg.moments_of_inertia))?;
+    dict.set_item("principal_axes", mat3_to_array(py, &pg.principal_axes))?;
+    dict.set_item("center_of_mass", vec3_to_array(py, pg.center_of_mass))?;
+    let ops: Vec<Bound<'py, PyArray2<f64>>> = pg
+        .operations
+        .iter()
+        .map(|m| mat3_to_array(py, m))
+        .collect();
+    dict.set_item("operations", ops)?;
+    Ok(dict.unbind())
+}
+
+#[pyfunction]
+#[pyo3(signature = (atoms, tolerance=1e-2))]
+fn symmetrize_molecule(atoms: &PyAtoms, tolerance: f64) -> PyResult<PyAtoms> {
+    let core = atoms.to_core_cloned()?;
+    let (out, _rmsd) = fastatoms_core::symmetry::molecular::symmetrize_molecule(&core, tolerance)
+        .map_err(to_py_err)?;
+    Ok(PyAtoms::from_core(out))
+}
+
+#[pyfunction]
+#[pyo3(signature = (atoms, mesh, shift=[0.0, 0.0, 0.0], time_reversal=true, tolerance=1e-4))]
+fn generate_ibz_mesh<'py>(
+    py: Python<'py>,
+    atoms: &PyAtoms,
+    mesh: [usize; 3],
+    shift: [f64; 3],
+    time_reversal: bool,
+    tolerance: f64,
+) -> PyResult<Py<pyo3::types::PyDict>> {
+    let core = atoms.to_core_cloned()?;
+    let ibz = fastatoms_core::symmetry::ibz::generate_ibz_mesh(
+        &core,
+        mesh,
+        shift,
+        tolerance,
+        time_reversal,
+    )
+    .map_err(to_py_err)?;
+    let nq = ibz.kpoints.len();
+    let mut flat_q = Vec::with_capacity(3 * nq);
+    for q in &ibz.kpoints {
+        flat_q.push(q.x);
+        flat_q.push(q.y);
+        flat_q.push(q.z);
+    }
+    let total_points = ibz.grid[0] * ibz.grid[1] * ibz.grid[2];
+    let dict = pyo3::types::PyDict::new(py);
+    dict.set_item("mesh", ibz.grid)?;
+    dict.set_item("shift", ibz.shift)?;
+    dict.set_item("qpoints", crate::helpers::vec_to_array2(py, flat_q, nq, 3)?)?;
+    dict.set_item(
+        "weights",
+        crate::helpers::vec_to_array1(py, ibz.weights.iter().map(|&w| w as f64).collect()),
+    )?;
+    dict.set_item("full_to_ibz", ibz.full_to_ibz)?;
+    dict.set_item("total_points", total_points)?;
+    Ok(dict.unbind())
+}
+
+#[pyfunction]
+#[pyo3(signature = (atoms, forces, tolerance=1e-4))]
+fn symmetrize_forces<'py>(
+    py: Python<'py>,
+    atoms: &PyAtoms,
+    forces: &Bound<'_, PyAny>,
+    tolerance: f64,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let core = atoms.to_core_cloned()?;
+    let n = core.size();
+    let flat = crate::helpers::as_flat_doubles(forces, n, 3, "forces")?;
+    let ds = fastatoms_core::symmetry::find_symmetry(&core, tolerance).map_err(to_py_err)?;
+    let sym = fastatoms_core::optimize::filter::symmetrize_forces(&core, &ds, &flat)
+        .map_err(to_py_err)?;
+    crate::helpers::vec_to_array2(py, sym, n, 3)
+}
+
+#[pyfunction]
+#[pyo3(signature = (atoms, stress, tolerance=1e-4))]
+fn symmetrize_stress<'py>(
+    py: Python<'py>,
+    atoms: &PyAtoms,
+    stress: &Bound<'_, PyAny>,
+    tolerance: f64,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let core = atoms.to_core_cloned()?;
+    let v = crate::helpers::as_doubles_vec(stress, "stress")?;
+    if v.len() != 6 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "symmetrize_stress: expected 6 Voigt stress components",
+        ));
+    }
+    let ds = fastatoms_core::symmetry::find_symmetry(&core, tolerance).map_err(to_py_err)?;
+    let sym = fastatoms_core::optimize::filter::symmetrize_stress(
+        &ds,
+        [v[0], v[1], v[2], v[3], v[4], v[5]],
+    );
+    Ok(crate::helpers::vec_to_array1(py, sym.to_vec()))
+}
+
+#[pyfunction]
+#[pyo3(signature = (atoms, symprec=1e-4, mag_tol=1e-3, collinear_spin_only=false))]
+fn find_magnetic_symmetry<'py>(
+    py: Python<'py>,
+    atoms: &PyAtoms,
+    symprec: f64,
+    mag_tol: f64,
+    collinear_spin_only: bool,
+) -> PyResult<Py<pyo3::types::PyDict>> {
+    let core = atoms.to_core_cloned()?;
+    let msg = fastatoms_core::symmetry::magnetic::find_magnetic_symmetry(
+        &core,
+        symprec,
+        mag_tol,
+        collinear_spin_only,
+    )
+    .map_err(to_py_err)?;
+    let dict = pyo3::types::PyDict::new(py);
+    dict.set_item("magnetic_type", msg.magnetic_type.as_str())?;
+    dict.set_item("bns_number", msg.bns_number.clone())?;
+    dict.set_item("bns_label", msg.bns_label.clone())?;
+    dict.set_item("og_symbol", msg.og_symbol.clone())?;
+    dict.set_item("family_sg_number", msg.family_sg_number)?;
+    dict.set_item("family_sg_symbol", msg.family_sg_symbol.clone())?;
+    dict.set_item("unitary_sg_symbol", msg.unitary_sg_symbol.clone())?;
+    dict.set_item("order", msg.order())?;
+    dict.set_item("unitary_order", msg.unitary_order())?;
+    dict.set_item("antiunitary_order", msg.antiunitary_order())?;
+    dict.set_item("mpg", msg.point_group.symbol.clone())?;
+    dict.set_item("has_time_reversal", msg.point_group.has_time_reversal)?;
+    dict.set_item("has_inversion", msg.point_group.has_inversion)?;
+    dict.set_item("has_pt", msg.point_group.has_pt)?;
+    let anti_t: Vec<Bound<'py, PyArray1<f64>>> = msg
+        .anti_translations
+        .iter()
+        .map(|&v| vec3_to_array(py, v))
+        .collect();
+    dict.set_item("anti_translations", anti_t)?;
+    let mut wyckoff_list = Vec::with_capacity(msg.wyckoff.len());
+    for w in &msg.wyckoff {
+        let wd = pyo3::types::PyDict::new(py);
+        wd.set_item("atoms", w.atoms.clone())?;
+        wd.set_item("representative_index", w.representative_index)?;
+        wd.set_item("representative_frac", vec3_to_array(py, w.representative_frac))?;
+        wd.set_item("site_order", w.site_order)?;
+        let basis: Vec<Bound<'py, PyArray1<f64>>> = w
+            .allowed_moment_basis
+            .iter()
+            .map(|&v| vec3_to_array(py, v))
+            .collect();
+        wd.set_item("allowed_moment_basis", basis)?;
+        wyckoff_list.push(wd);
+    }
+    dict.set_item("wyckoff", wyckoff_list)?;
+    Ok(dict.unbind())
+}
+
+#[pyfunction]
+#[pyo3(signature = (atoms, symprec=1e-4, mag_tol=1e-3, collinear_spin_only=false))]
+fn neumann_tensor_constraints<'py>(
+    py: Python<'py>,
+    atoms: &PyAtoms,
+    symprec: f64,
+    mag_tol: f64,
+    collinear_spin_only: bool,
+) -> PyResult<Py<pyo3::types::PyDict>> {
+    let core = atoms.to_core_cloned()?;
+    let msg = fastatoms_core::symmetry::magnetic::find_magnetic_symmetry(
+        &core,
+        symprec,
+        mag_tol,
+        collinear_spin_only,
+    )
+    .map_err(to_py_err)?;
+    let rep = fastatoms_core::symmetry::magnetic::neumann_tensor_constraints(&msg);
+    let dict = pyo3::types::PyDict::new(py);
+    dict.set_item("magnetization_allowed", rep.magnetization_allowed)?;
+    dict.set_item(
+        "magnetization_basis",
+        rep.magnetization_basis
+            .iter()
+            .map(|&v| vec3_to_array(py, v))
+            .collect::<Vec<_>>(),
+    )?;
+    dict.set_item("polarization_allowed", rep.polarization_allowed)?;
+    dict.set_item(
+        "polarization_basis",
+        rep.polarization_basis
+            .iter()
+            .map(|&v| vec3_to_array(py, v))
+            .collect::<Vec<_>>(),
+    )?;
+    dict.set_item("ahe_allowed", rep.ahe_allowed)?;
+    dict.set_item(
+        "ahe_basis",
+        rep.ahe_basis
+            .iter()
+            .map(|&v| vec3_to_array(py, v))
+            .collect::<Vec<_>>(),
+    )?;
+    dict.set_item("magnetoelectric_allowed", rep.magnetoelectric_allowed)?;
+    dict.set_item(
+        "magnetoelectric_independent_components",
+        rep.magnetoelectric_independent_components,
+    )?;
+    dict.set_item("magnetoelectric_mask", rep.magnetoelectric_mask)?;
+    dict.set_item(
+        "symmetric_conductivity_independent_components",
+        rep.symmetric_conductivity_independent_components,
+    )?;
+    dict.set_item(
+        "symmetric_conductivity_mask",
+        rep.symmetric_conductivity_mask,
+    )?;
+    Ok(dict.unbind())
+}
+
+#[pyfunction]
+#[pyo3(signature = (atoms, symprec=1e-4, mag_tol=1e-3))]
+fn find_spin_space_group<'py>(
+    py: Python<'py>,
+    atoms: &PyAtoms,
+    symprec: f64,
+    mag_tol: f64,
+) -> PyResult<Py<pyo3::types::PyDict>> {
+    let core = atoms.to_core_cloned()?;
+    let ssg = fastatoms_core::symmetry::spin_group::find_spin_space_group(&core, symprec, mag_tol)
+        .map_err(to_py_err)?;
+    let dict = pyo3::types::PyDict::new(py);
+    dict.set_item("spin_order", ssg.spin_order.as_str())?;
+    dict.set_item("magnetic_class", ssg.magnetic_class.as_str())?;
+    dict.set_item("is_altermagnet", ssg.is_altermagnet())?;
+    dict.set_item("altermagnet_wave", ssg.altermagnet_wave.clone())?;
+    dict.set_item("spin_only_group", ssg.spin_only_group.clone())?;
+    dict.set_item("net_moment", vec3_to_array(py, ssg.net_moment))?;
+    dict.set_item("has_pt_symmetry", ssg.has_pt_symmetry)?;
+    dict.set_item("has_t_tau_symmetry", ssg.has_t_tau_symmetry)?;
+    dict.set_item("opposite_sublattice_ops", ssg.opposite_sublattice_ops)?;
+    dict.set_item("order", ssg.order())?;
+    Ok(dict.unbind())
+}
+
+#[pyfunction]
+#[pyo3(signature = (atoms, mesh, shift=[0.0, 0.0, 0.0], symprec=1e-4, mag_tol=1e-3, collinear_spin_only=false))]
+fn generate_magnetic_ibz_mesh<'py>(
+    py: Python<'py>,
+    atoms: &PyAtoms,
+    mesh: [usize; 3],
+    shift: [f64; 3],
+    symprec: f64,
+    mag_tol: f64,
+    collinear_spin_only: bool,
+) -> PyResult<Py<pyo3::types::PyDict>> {
+    let core = atoms.to_core_cloned()?;
+    let ibz = fastatoms_core::symmetry::ibz::generate_magnetic_ibz_mesh(
+        &core,
+        mesh,
+        shift,
+        symprec,
+        mag_tol,
+        collinear_spin_only,
+    )
+    .map_err(to_py_err)?;
+    let nq = ibz.kpoints.len();
+    let mut flat_q = Vec::with_capacity(3 * nq);
+    for q in &ibz.kpoints {
+        flat_q.push(q.x);
+        flat_q.push(q.y);
+        flat_q.push(q.z);
+    }
+    let dict = pyo3::types::PyDict::new(py);
+    dict.set_item("mesh", ibz.grid)?;
+    dict.set_item("shift", ibz.shift)?;
+    dict.set_item("qpoints", crate::helpers::vec_to_array2(py, flat_q, nq, 3)?)?;
+    dict.set_item(
+        "weights",
+        crate::helpers::vec_to_array1(py, ibz.weights.iter().map(|&w| w as f64).collect()),
+    )?;
+    dict.set_item("full_to_ibz", ibz.full_to_ibz)?;
+    dict.set_item("total_points", ibz.grid[0] * ibz.grid[1] * ibz.grid[2])?;
+    dict.set_item("time_reversal", ibz.time_reversal)?;
+    Ok(dict.unbind())
+}
+
+#[pyfunction]
+#[pyo3(signature = (atoms, magmoms, symprec=1e-4, mag_tol=1e-3))]
+fn symmetrize_magmoms<'py>(
+    py: Python<'py>,
+    atoms: &PyAtoms,
+    magmoms: &Bound<'_, PyAny>,
+    symprec: f64,
+    mag_tol: f64,
+) -> PyResult<Py<PyAny>> {
+    let core = atoms.to_core_cloned()?;
+    let n = core.size();
+    let msg = fastatoms_core::symmetry::magnetic::find_magnetic_symmetry(&core, symprec, mag_tol, false)
+        .map_err(to_py_err)?;
+    if let Ok(flat3) = crate::helpers::as_flat_doubles(magmoms, n, 3, "magmoms") {
+        let vecs: Vec<_> = flat3
+            .chunks_exact(3)
+            .map(|c| fastatoms_core::core::vec3::Vec3::new(c[0], c[1], c[2]))
+            .collect();
+        let sym = fastatoms_core::optimize::filter::symmetrize_magmoms(
+            &msg,
+            &fastatoms_core::core::atoms::MagneticMoments::NonCollinear(vecs),
+        )
+        .map_err(to_py_err)?;
+        let out_vecs = sym.as_vectors(n);
+        let mut flat = Vec::with_capacity(3 * n);
+        for v in out_vecs {
+            flat.push(v.x);
+            flat.push(v.y);
+            flat.push(v.z);
+        }
+        return Ok(crate::helpers::vec_to_array2(py, flat, n, 3)?.into_any().unbind());
+    }
+    let flat1 = crate::helpers::as_flat_doubles(magmoms, n, 1, "magmoms")?;
+    let sym = fastatoms_core::optimize::filter::symmetrize_magmoms(
+        &msg,
+        &fastatoms_core::core::atoms::MagneticMoments::Collinear(flat1),
+    )
+    .map_err(to_py_err)?;
+    match sym {
+        fastatoms_core::core::atoms::MagneticMoments::Collinear(v) => {
+            Ok(crate::helpers::vec_to_array1(py, v).into_any().unbind())
+        }
+        _ => Ok(py.None()),
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (atoms, tolerance=1e-3))]
+fn find_layer_group<'py>(
+    py: Python<'py>,
+    atoms: &PyAtoms,
+    tolerance: f64,
+) -> PyResult<Py<pyo3::types::PyDict>> {
+    let core = atoms.to_core_cloned()?;
+    let lg = fastatoms_core::symmetry::subperiodic::find_layer_group(&core, tolerance)
+        .map_err(to_py_err)?;
+    let dict = pyo3::types::PyDict::new(py);
+    dict.set_item("number", lg.number)?;
+    dict.set_item("symbol", lg.symbol)?;
+    dict.set_item("point_group", lg.point_group)?;
+    dict.set_item("crystal_system", lg.crystal_system)?;
+    dict.set_item("normal_axis", lg.normal_axis)?;
+    dict.set_item("order", lg.operations.len())?;
+    dict.set_item("has_horizontal_mirror", lg.has_horizontal_mirror)?;
+    dict.set_item("has_inversion", lg.has_inversion)?;
+    dict.set_item("is_centered", lg.is_centered)?;
+    Ok(dict.unbind())
+}
+
+#[pyfunction]
+#[pyo3(signature = (atoms, tolerance=1e-3))]
+fn find_rod_group<'py>(
+    py: Python<'py>,
+    atoms: &PyAtoms,
+    tolerance: f64,
+) -> PyResult<Py<pyo3::types::PyDict>> {
+    let core = atoms.to_core_cloned()?;
+    let rg = fastatoms_core::symmetry::subperiodic::find_rod_group(&core, tolerance)
+        .map_err(to_py_err)?;
+    let dict = pyo3::types::PyDict::new(py);
+    dict.set_item("number", rg.number)?;
+    dict.set_item("symbol", rg.symbol)?;
+    dict.set_item("point_group", rg.point_group)?;
+    dict.set_item("crystal_system", rg.crystal_system)?;
+    dict.set_item("periodic_axis", rg.periodic_axis)?;
+    dict.set_item("order", rg.operations.len())?;
+    dict.set_item("has_screw", rg.has_screw)?;
+    dict.set_item("has_glide", rg.has_glide)?;
+    Ok(dict.unbind())
+}
+
+#[pyfunction]
+fn ita_space_group_info<'py>(py: Python<'py>, number: i32) -> PyResult<Py<pyo3::types::PyDict>> {
+    let info = fastatoms_core::symmetry::ita_table::ita_space_group_info(number)
+        .map_err(to_py_err)?;
+    let dict = pyo3::types::PyDict::new(py);
+    dict.set_item("number", info.number)?;
+    dict.set_item("symbol", info.symbol)?;
+    dict.set_item("hall_symbol", info.hall_symbol)?;
+    dict.set_item(
+        "crystal_system",
+        fastatoms_core::symmetry::pointgroup::crystal_system_name(info.crystal_system),
+    )?;
+    dict.set_item("centring", format!("{:?}", info.centring))?;
+    dict.set_item("point_group", info.point_group)?;
+    dict.set_item("centrosymmetric", info.centrosymmetric)?;
+    dict.set_item("general_multiplicity", info.general_multiplicity)?;
+    dict.set_item("general_wyckoff_letter", info.general_wyckoff_letter.to_string())?;
+    Ok(dict.unbind())
+}
+
 pub fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let sub = PyModule::new(py, "symmetry")?;
     sub.add_class::<PyCrystalSystem>()?;
@@ -464,6 +886,19 @@ pub fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
     sub.add_function(wrap_pyfunction!(space_group_table, &sub)?)?;
     sub.add_function(wrap_pyfunction!(space_group_number, &sub)?)?;
     sub.add_function(wrap_pyfunction!(space_group_symbol, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(molecular_point_group, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(symmetrize_molecule, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(generate_ibz_mesh, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(symmetrize_forces, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(symmetrize_stress, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(find_magnetic_symmetry, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(neumann_tensor_constraints, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(find_spin_space_group, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(generate_magnetic_ibz_mesh, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(symmetrize_magmoms, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(find_layer_group, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(find_rod_group, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(ita_space_group_info, &sub)?)?;
 
     // Re-export core symmetry search functions inside `fastatoms.symmetry`.
     for name in [

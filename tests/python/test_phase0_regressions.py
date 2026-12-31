@@ -84,8 +84,8 @@ def test_ase_bridge_preserves_initial_magmoms():
     ase_atoms.set_initial_magnetic_moments([2.2, -2.2])
 
     fa_atoms = fa.from_ase(ase_atoms)
-    assert "initial_magmoms" in fa_atoms.array_names()
-    np.testing.assert_allclose(fa_atoms.get_array("initial_magmoms"), [2.2, -2.2])
+    assert fa_atoms.has_magmoms
+    np.testing.assert_allclose(fa_atoms.magmoms, [2.2, -2.2])
 
     back = fa.to_ase(fa_atoms)
     np.testing.assert_allclose(back.get_initial_magnetic_moments(), [2.2, -2.2])

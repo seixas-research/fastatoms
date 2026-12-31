@@ -1,6 +1,8 @@
 //! Momentum-conserving q-point triplet generation (`q + q' + q'' = G`).
 
-use crate::core::vec3::Vec3;
+use std::collections::BTreeMap;
+
+use crate::core::vec3::{Mat3, Vec3};
 use crate::error::{FastAtomsError, Result};
 
 /// Index-based triplet set for a fixed `q` point on a uniform `n1 × n2 × n3` grid.
@@ -10,6 +12,84 @@ pub struct TripletSet {
     pub q_index: usize,
     /// `(q_idx, q1_idx, q2_idx)` satisfying `q + q1 + q2 ≡ 0 (mod grid)`.
     pub triplets: Vec<(usize, usize, usize)>,
+}
+
+/// Little-group symmetry-reduced triplet set `(q_idx, q1_idx, q2_idx, weight)`
+/// where `Σ weight == n1 * n2 * n3`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IrreducibleTripletSet {
+    pub grid: [usize; 3],
+    pub q_index: usize,
+    pub triplets: Vec<(usize, usize, usize, usize)>,
+}
+
+/// Apply integer fractional rotation `W` (in reciprocal space `q' = W * q`) to
+/// a grid index on `grid`, returning `None` if the rotated point does not land
+/// on the grid (e.g. non-commensurate anisotropic mesh).
+fn rotate_grid_index(grid: [usize; 3], idx: usize, w: &Mat3) -> Option<usize> {
+    let q = q_frac_from_grid(grid, idx);
+    let qr = *w * q;
+    let mut out = [0usize; 3];
+    for a in 0..3 {
+        let scaled = qr[a] * (grid[a] as f64);
+        let rounded = scaled.round();
+        if (scaled - rounded).abs() > 1e-4 {
+            return None;
+        }
+        out[a] = (rounded as isize).rem_euclid(grid[a] as isize) as usize;
+    }
+    Some(grid_index(grid, out))
+}
+
+/// Reduce momentum-conserving triplets `(q, q', q'')` using the little group of
+/// `q` (`G_q = {W ∈ G : W q ≡ q (mod G)}`) plus permutation symmetry `(q', q'') ↔ (q'', q')`.
+pub fn build_irreducible_triplets(
+    grid: [usize; 3],
+    q_index: usize,
+    rotations: &[Mat3],
+) -> Result<IrreducibleTripletSet> {
+    let full = build_triplets(grid, q_index)?;
+    // Filter rotations to the little group of q_index on this mesh
+    let mut little: Vec<Mat3> = Vec::new();
+    for w in rotations {
+        if rotate_grid_index(grid, q_index, w) == Some(q_index) {
+            little.push(*w);
+        }
+    }
+    if little.is_empty() {
+        little.push(Mat3::identity());
+    }
+
+    let mut buckets: BTreeMap<(usize, usize), (usize, usize, usize)> = BTreeMap::new();
+    for &(_q, q1, q2) in &full.triplets {
+        let mut canon = (q1, q2);
+        for w in &little {
+            if let (Some(r1), Some(r2)) = (
+                rotate_grid_index(grid, q1, w),
+                rotate_grid_index(grid, q2, w),
+            ) {
+                let pair = (r1, r2);
+                if pair < canon {
+                    canon = pair;
+                }
+            }
+        }
+        buckets
+            .entry(canon)
+            .and_modify(|e| e.2 += 1)
+            .or_insert((q1, q2, 1));
+    }
+
+    let triplets = buckets
+        .into_values()
+        .map(|(q1, q2, weight)| (q_index, q1, q2, weight))
+        .collect();
+
+    Ok(IrreducibleTripletSet {
+        grid,
+        q_index,
+        triplets,
+    })
 }
 
 #[inline]

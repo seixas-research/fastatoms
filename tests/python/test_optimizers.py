@@ -95,10 +95,13 @@ def test_minimize_rejects_a_bad_objective():
         fa.BFGS().minimize(lambda x: 1.0, np.zeros(3))
     with pytest.raises(ValueError, match="exactly"):
         fa.BFGS().minimize(lambda x: (1.0, x, x), np.zeros(3))
-    # The convergence test groups the gradient in threes, so the length has to
-    # be a multiple of three.
+    # Arbitrary N-D coordinate vectors (including non-multiples of 3) are supported.
+    res, x_opt = fa.BFGS(fmax=1e-6).minimize(quadratic([1.0, 2.0], [3.0, -4.0]), np.zeros(2))
+    assert res.converged
+    assert x_opt == pytest.approx([3.0, -4.0], abs=1e-5)
+    # Empty coordinate vectors are still rejected.
     with pytest.raises(fa.OptimizerError):
-        fa.BFGS().minimize(quadratic([1, 1], [0, 0]), np.zeros(2))
+        fa.BFGS().minimize(lambda x: (0.0, x), np.zeros(0))
 
 
 # --------------------------------------------------------------------------

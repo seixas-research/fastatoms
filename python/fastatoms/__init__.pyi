@@ -412,4 +412,88 @@ def wham_1d(
     tolerance: float = ...,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
 
+class CSVR:
+    def __init__(self, *, tau: float = ..., seed: int = ...) -> None: ...
+    @property
+    def name(self) -> str: ...
+    @property
+    def samples_canonical(self) -> bool: ...
+    @property
+    def heat(self) -> float: ...
+
+class CRescale:
+    def __init__(
+        self,
+        *,
+        tau: float = ...,
+        compressibility: float = ...,
+        max_strain: float = ...,
+        seed: int = ...,
+    ) -> None: ...
+    @property
+    def name(self) -> str: ...
+    @property
+    def samples_isobaric(self) -> bool: ...
+    @property
+    def compressibility(self) -> float: ...
+
+class SpinHamiltonian:
+    def __init__(
+        self,
+        moments_mub: Sequence[float],
+        *,
+        anisotropy_ev: Sequence[float] | None = ...,
+        anisotropy_axis: Sequence[float] | None = ...,
+        external_field_t: Sequence[float] | None = ...,
+    ) -> None: ...
+    def add_pair(
+        self,
+        i: int,
+        j: int,
+        j_ev: float,
+        dmi_ev: Sequence[float] | None = ...,
+    ) -> None: ...
+    def energy_and_fields(
+        self, spins: ArrayLike
+    ) -> tuple[float, NDArray[np.float64]]: ...
+    def run_llg(
+        self,
+        spins: ArrayLike,
+        dt_fs: float,
+        steps: int = ...,
+        gilbert_alpha: float = ...,
+    ) -> tuple[float, NDArray[np.float64]]: ...
+    def run_gneb(
+        self,
+        initial: ArrayLike,
+        final_spins: ArrayLike,
+        n_images: int = ...,
+        spring_ev: float = ...,
+        climbing: bool = ...,
+        fmax_ev: float = ...,
+        max_steps: int = ...,
+    ) -> dict[str, Any]: ...
+
+def write_vtu(
+    path: str,
+    atoms: Atoms,
+    vectors: ArrayLike | None = ...,
+    vector_name: str = ...,
+) -> None: ...
+def write_cube(
+    path: str,
+    atoms: Atoms,
+    values: ArrayLike,
+    grid_shape: Sequence[int],
+    origin: Sequence[float] = ...,
+    comment: str = ...,
+) -> None: ...
+def write_bxsf(
+    path: str,
+    bands: Any,
+    cell: Any,
+    grid: Sequence[int],
+    spin: int = ...,
+) -> None: ...
+
 def __getattr__(name: str) -> Any: ...

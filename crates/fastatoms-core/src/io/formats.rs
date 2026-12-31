@@ -5,6 +5,7 @@ use crate::io::extxyz::{
     read_extxyz, read_extxyz_frames, write_extxyz, write_extxyz_frames, ExtxyzOptions,
 };
 use crate::io::lammps::{read_lammps_data, write_lammps_data};
+use crate::io::mcif::{read_mcif, write_mcif};
 use crate::io::pdb::{read_pdb, write_pdb};
 use crate::io::xsf::{read_xsf, write_xsf};
 use crate::io::vasp::{
@@ -21,6 +22,7 @@ pub enum Format {
     Xdatcar,
     Outcar,
     Cif,
+    Mcif,
     LammpsData,
     Pdb,
     SiestaXv,
@@ -35,6 +37,7 @@ pub fn format_name(format: Format) -> &'static str {
         Format::Xdatcar => "xdatcar",
         Format::Outcar => "outcar",
         Format::Cif => "cif",
+        Format::Mcif => "mcif",
         Format::LammpsData => "lammps",
         Format::Pdb => "pdb",
         Format::SiestaXv => "xv",
@@ -103,6 +106,9 @@ pub fn format_from_path(path: &str) -> Format {
     if ext == "lmp" || ext == "data" {
         return Format::LammpsData;
     }
+    if ext == "mcif" {
+        return Format::Mcif;
+    }
     if ext == "pdb" {
         return Format::Pdb;
     }
@@ -139,6 +145,7 @@ pub fn format_from_name(name: &str) -> Result<Format> {
         "xdatcar" => Ok(Format::Xdatcar),
         "outcar" => Ok(Format::Outcar),
         "cif" => Ok(Format::Cif),
+        "mcif" => Ok(Format::Mcif),
         "lammps" | "lmp" | "lammps-data" => Ok(Format::LammpsData),
         "pdb" => Ok(Format::Pdb),
         "xv" | "siesta-xv" => Ok(Format::SiestaXv),
@@ -170,6 +177,7 @@ pub fn read(path: &str, frame: isize) -> Result<Atoms> {
         Format::Xdatcar => pick(read_xdatcar(path)?, frame, path),
         Format::Outcar => pick(read_outcar(path)?, frame, path),
         Format::Cif => pick(read_cif_frames(path, 1e-4)?, frame, path),
+        Format::Mcif => read_mcif(std::path::Path::new(path)),
         Format::LammpsData => read_lammps_data(path),
         Format::Pdb => read_pdb(path),
         Format::SiestaXv => {
@@ -192,6 +200,7 @@ pub fn read_frames(path: &str) -> Result<Vec<Atoms>> {
         Format::Xdatcar => read_xdatcar(path),
         Format::Outcar => read_outcar(path),
         Format::Cif => read_cif_frames(path, 1e-4),
+        Format::Mcif => Ok(vec![read_mcif(std::path::Path::new(path))?]),
         Format::LammpsData => Ok(vec![read_lammps_data(path)?]),
         Format::Pdb => Ok(vec![read_pdb(path)?]),
         Format::SiestaXv => {
@@ -224,6 +233,7 @@ pub fn write(path: &str, atoms: &Atoms, options: ExtxyzOptions) -> Result<()> {
         Format::Yaml => write_yaml_file(path, atoms, false),
         Format::Poscar => write_poscar(path, atoms, PoscarOptions::default()),
         Format::Cif => write_cif(path, atoms, CifOptions::default()),
+        Format::Mcif => write_mcif(std::path::Path::new(path), atoms),
         Format::LammpsData => write_lammps_data(path, atoms),
         Format::Pdb => write_pdb(path, atoms),
         Format::SiestaXv => {

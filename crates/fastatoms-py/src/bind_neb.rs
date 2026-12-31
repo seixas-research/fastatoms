@@ -71,6 +71,24 @@ impl PyBandProfile {
         vec_to_array1(py, self.inner.image_fmax.clone())
     }
     #[getter]
+    fn tangent_forces<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_to_array1(py, self.inner.tangent_forces.clone())
+    }
+    #[pyo3(signature = (samples=101))]
+    fn hermite_spline<'py>(
+        &self,
+        py: Python<'py>,
+        samples: usize,
+    ) -> (Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>) {
+        let pts = self.inner.hermite_spline(samples);
+        let s: Vec<f64> = pts.iter().map(|&(sv, _)| sv).collect();
+        let e: Vec<f64> = pts.iter().map(|&(_, ev)| ev).collect();
+        (vec_to_array1(py, s), vec_to_array1(py, e))
+    }
+    fn hermite_saddle(&self) -> (f64, f64) {
+        self.inner.hermite_saddle()
+    }
+    #[getter]
     fn highest(&self) -> usize {
         self.inner.highest
     }
@@ -704,6 +722,56 @@ fn make_autoneb(
     })
 }
 
+#[pyfunction]
+#[pyo3(signature = (initial, final_atoms, images=5, spring_constant=0.5, pressure_ev_a3=0.0, climbing=true, fmax=0.02, max_steps=200))]
+#[allow(clippy::too_many_arguments)]
+fn run_ssneb<'py>(
+    py: Python<'py>,
+    initial: &PyAtoms,
+    final_atoms: &PyAtoms,
+    images: usize,
+    spring_constant: f64,
+    pressure_ev_a3: f64,
+    climbing: bool,
+    fmax: f64,
+    max_steps: usize,
+) -> PyResult<Py<pyo3::types::PyDict>> {
+    let a = initial.to_core_cloned()?;
+    let b = final_atoms.to_core_cloned()?;
+    let opts = fastatoms_core::neb::ssneb::SsNebOptions {
+        spring_constant,
+        pressure_ev_a3,
+        climbing,
+        fmax,
+        max_steps,
+        ..Default::default()
+    };
+    let (res, final_imgs) = py
+        .detach(move || -> fastatoms_core::error::Result<_> {
+            let band = fastatoms_core::neb::ssneb::SolidStateNeb::interpolate(&a, &b, images)?;
+            let mut ss = fastatoms_core::neb::ssneb::SolidStateNeb::new(band, opts)?;
+            let r = ss.run()?;
+            Ok((r, ss.images))
+        })
+        .map_err(to_py_err)?;
+    let dict = pyo3::types::PyDict::new(py);
+    dict.set_item("converged", res.converged)?;
+    dict.set_item("steps", res.steps)?;
+    dict.set_item("fmax", res.fmax)?;
+    dict.set_item("enthalpies", crate::helpers::vec_to_array1(py, res.enthalpies))?;
+    dict.set_item(
+        "reaction_coordinates",
+        crate::helpers::vec_to_array1(py, res.reaction_coordinates),
+    )?;
+    dict.set_item("forward_barrier", res.forward_barrier)?;
+    dict.set_item("reverse_barrier", res.reverse_barrier)?;
+    dict.set_item(
+        "images",
+        final_imgs.into_iter().map(PyAtoms::from_core).collect::<Vec<_>>(),
+    )?;
+    Ok(dict.unbind())
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyBandProfile>()?;
     m.add_class::<PyNEB>()?;
@@ -713,5 +781,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(closest_approach, m)?)?;
     m.add_function(wrap_pyfunction!(make_band, m)?)?;
     m.add_function(wrap_pyfunction!(make_autoneb, m)?)?;
+    m.add_function(wrap_pyfunction!(run_ssneb, m)?)?;
     Ok(())
 }

@@ -173,76 +173,135 @@ pub fn hermitian_eigen(
         };
     }
 
-    // General complex Hermitian path via 2N x 2N real-symmetric embedding.
-    let m = 2 * n;
-    let mut big = DMatrix::zeros(m, m);
-    for i in 0..n {
-        for j in 0..n {
-            let v = a[(i, j)];
-            big[(i, j)] = v.re;
-            big[(i + n, j + n)] = v.re;
-            big[(i, j + n)] = -v.im;
-            big[(i + n, j)] = v.im;
+    // Native N x N complex Householder tridiagonalization (no 2N x 2N embedding):
+    // 1. Reduce Hermitian A to complex Hermitian tridiagonal: Q^H A Q = T_c
+    // 2. Apply diagonal unitary phase D so T_r = D^H T_c D is real symmetric tridiagonal
+    // 3. Solve N x N real symmetric tridiagonal T_r via nalgebra::SymmetricEigen
+    // 4. Back-transform complex eigenvectors V = Q * D * V_real
+    let mut h = a;
+    let mut q = ComplexMatrix::identity(n);
+    let mut u = vec![Complex64::new(0.0, 0.0); n];
+    let mut p = vec![Complex64::new(0.0, 0.0); n];
+
+    for k in 0..n.saturating_sub(2) {
+        let mut norm2 = 0.0;
+        for i in (k + 1)..n {
+            norm2 += h[(i, k)].norm_sqr();
+        }
+        let sigma = norm2.sqrt();
+        if sigma <= 1e-30 * scale {
+            continue;
+        }
+        let x0 = h[(k + 1, k)];
+        let phase = if x0.norm() > 1e-30 {
+            x0 / x0.norm()
+        } else {
+            Complex64::new(1.0, 0.0)
+        };
+        let mut v_norm2 = 0.0;
+        for i in (k + 1)..n {
+            u[i] = h[(i, k)];
+        }
+        u[k + 1] += phase * sigma;
+        for i in (k + 1)..n {
+            v_norm2 += u[i].norm_sqr();
+        }
+        if v_norm2 <= 1e-30 * scale * scale {
+            continue;
+        }
+        let inv_vn = 1.0 / v_norm2.sqrt();
+        for i in (k + 1)..n {
+            u[i] *= inv_vn;
+        }
+        // Now P = I - 2 u u^H is unitary Hermitian.
+        // Compute p = 2 * H_sub * u
+        for i in (k + 1)..n {
+            let mut acc = Complex64::new(0.0, 0.0);
+            for j in (k + 1)..n {
+                acc += h[(i, j)] * u[j];
+            }
+            p[i] = acc * 2.0;
+        }
+        // alpha = u^H * p (real for Hermitian H)
+        let mut alpha = Complex64::new(0.0, 0.0);
+        for i in (k + 1)..n {
+            alpha += u[i].conj() * p[i];
+        }
+        // w = p - alpha * u (stored back in p)
+        for i in (k + 1)..n {
+            p[i] -= alpha * u[i];
+        }
+        // Rank-2 Hermitian update: H_sub <- H_sub - u * w^H - w * u^H
+        for i in (k + 1)..n {
+            for j in (k + 1)..n {
+                h[(i, j)] -= u[i] * p[j].conj() + p[i] * u[j].conj();
+            }
+        }
+        // Update column/row k explicitly to exact tridiagonal form
+        h[(k + 1, k)] = -phase * sigma;
+        h[(k, k + 1)] = h[(k + 1, k)].conj();
+        for i in (k + 2)..n {
+            h[(i, k)] = Complex64::new(0.0, 0.0);
+            h[(k, i)] = Complex64::new(0.0, 0.0);
+        }
+        // Accumulate Q <- Q * (I - 2 u u^H) = Q - 2 (Q u) u^H
+        for row in 0..n {
+            let mut qu = Complex64::new(0.0, 0.0);
+            for j in (k + 1)..n {
+                qu += q[(row, j)] * u[j];
+            }
+            let two_qu = qu * 2.0;
+            for j in (k + 1)..n {
+                q[(row, j)] -= two_qu * u[j].conj();
+            }
         }
     }
-    let eig = SymmetricEigen::new(big);
-    let mut order: Vec<usize> = (0..m).collect();
+
+    // Diagonal unitary phase transform D so T_r = D^H * T_c * D is real symmetric tridiagonal
+    let mut diag_phase = vec![Complex64::new(1.0, 0.0); n];
+    let mut tridiag = DMatrix::zeros(n, n);
+    for i in 0..n {
+        tridiag[(i, i)] = h[(i, i)].re;
+    }
+    for k in 0..n.saturating_sub(1) {
+        // Transformed subdiagonal (k+1, k) is conj(D[k+1]) * h[(k+1, k)] * D[k].
+        // Choose D[k+1] = D[k] * h[(k+1, k)] / |h[(k+1, k)]| so the subdiagonal is +|h[(k+1, k)]|.
+        let sub = h[(k + 1, k)];
+        let mag = sub.norm();
+        if mag > 1e-30 {
+            diag_phase[k + 1] = diag_phase[k] * (sub / mag);
+        } else {
+            diag_phase[k + 1] = diag_phase[k];
+        }
+        tridiag[(k + 1, k)] = mag;
+        tridiag[(k, k + 1)] = mag;
+    }
+
+    let eig = SymmetricEigen::new(tridiag);
+    let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&i, &j| eig.eigenvalues[i].total_cmp(&eig.eigenvalues[j]));
 
-    // Each Hermitian eigenvalue appears twice in `big`. Select N mutually
-    // orthogonal complex eigenvectors via modified Gram-Schmidt over the
-    // sorted 2N real candidates.
-    let deg_tol = (tolerance.max(1e-10) * scale).max(1e-9 * scale);
-    let mut values = Vec::with_capacity(n);
-    let mut vectors = ComplexMatrix::new(n);
-    let mut cand = vec![Complex64::new(0.0, 0.0); n];
-
-    let mut idx = 0usize;
-    while values.len() < n && idx < m {
-        let lam = eig.eigenvalues[order[idx]];
-        // Find contiguous degenerate block (size >= 2 in general).
-        let mut end = idx + 1;
-        while end < m && (eig.eigenvalues[order[end]] - lam).abs() <= deg_tol {
-            end += 1;
+    // Absorb D into Q: QD[row, col] = Q[row, col] * diag_phase[col]
+    for row in 0..n {
+        for col in 0..n {
+            q[(row, col)] *= diag_phase[col];
         }
-        let need = ((end - idx) / 2).max(1).min(n - values.len());
-
-        let mut picked = 0usize;
-        let base_col = values.len();
-        for &src in &order[idx..end] {
-            if picked >= need {
-                break;
-            }
-            for row in 0..n {
-                cand[row] = Complex64::new(
-                    eig.eigenvectors[(row, src)],
-                    eig.eigenvectors[(row + n, src)],
-                );
-            }
-            // Project out previously picked vectors in this block.
-            for prev in 0..picked {
-                let mut dot = Complex64::new(0.0, 0.0);
-                for row in 0..n {
-                    dot += vectors[(row, base_col + prev)].conj() * cand[row];
-                }
-                for row in 0..n {
-                    cand[row] -= dot * vectors[(row, base_col + prev)];
-                }
-            }
-            let norm: f64 = cand.iter().map(|c| c.norm_sqr()).sum::<f64>().sqrt();
-            if norm > 1e-6 {
-                let inv = 1.0 / norm;
-                let col = base_col + picked;
-                for row in 0..n {
-                    vectors[(row, col)] = cand[row] * inv;
-                }
-                values.push(lam);
-                picked += 1;
-            }
-        }
-        idx = end;
     }
 
+    let mut values = Vec::with_capacity(n);
+    let mut vectors = ComplexMatrix::new(n);
+    for (dst, &src) in order.iter().enumerate() {
+        values.push(eig.eigenvalues[src]);
+        for row in 0..n {
+            let mut acc = Complex64::new(0.0, 0.0);
+            for k in 0..n {
+                acc += q[(row, k)] * eig.eigenvectors[(k, src)];
+            }
+            vectors[(row, dst)] = acc;
+        }
+    }
+
+    let _ = tolerance;
     HermitianEigen {
         values,
         vectors,

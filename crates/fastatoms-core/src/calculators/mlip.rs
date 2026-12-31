@@ -20,7 +20,7 @@ use crate::util::text::canonical_key;
 const REQUEST_MAGIC: &[u8; 4] = b"FAMR";
 const REPLY_MAGIC: &[u8; 4] = b"FAMS";
 const HELLO_MAGIC: &[u8; 4] = b"FAMH";
-const PROTOCOL_VERSION: i32 = 1;
+const PROTOCOL_VERSION: i32 = 2;
 
 fn value_to_json(value: &Value) -> String {
     match value {
@@ -120,6 +120,7 @@ pub struct Graph {
     pub numbers: Vec<i64>,
     pub cell: Mat3,
     pub pbc: [bool; 3],
+    pub magmoms: crate::core::atoms::MagneticMoments,
     pub edge_index: Vec<i64>,
     pub unit_shifts: Vec<f64>,
     pub cutoff: f64,
@@ -156,6 +157,7 @@ pub fn build_graph(atoms: &Atoms, cutoff: f64, with_edges: bool) -> Result<Graph
         numbers: atoms.numbers().iter().map(|&z| z as i64).collect(),
         cell: *atoms.cell().matrix(),
         pbc: atoms.pbc(),
+        magmoms: atoms.magmoms().clone(),
         edge_index: Vec::new(),
         unit_shifts: Vec::new(),
         cutoff: if with_edges { cutoff } else { 0.0 },
@@ -195,6 +197,7 @@ pub struct Prediction {
     pub energy: f64,
     pub forces: Vec<f64>,
     pub stress: [f64; 6],
+    pub magmoms: crate::core::atoms::MagneticMoments,
     pub has_forces: bool,
     pub has_stress: bool,
 }
@@ -205,6 +208,7 @@ impl Default for Prediction {
             energy: 0.0,
             forces: Vec::new(),
             stress: [0.0; 6],
+            magmoms: crate::core::atoms::MagneticMoments::None,
             has_forces: false,
             has_stress: false,
         }
@@ -620,6 +624,24 @@ impl Backend for WorkerBackend {
         for &v in &graph.cell.m {
             request.extend_from_slice(&v.to_le_bytes());
         }
+        // Protocol v2: append initial magnetic moments mode + payload
+        match &graph.magmoms {
+            crate::core::atoms::MagneticMoments::None => request.push(0u8),
+            crate::core::atoms::MagneticMoments::Collinear(m) => {
+                request.push(1u8);
+                for &v in m {
+                    request.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            crate::core::atoms::MagneticMoments::NonCollinear(vecs) => {
+                request.push(3u8);
+                for v in vecs {
+                    request.extend_from_slice(&v.x.to_le_bytes());
+                    request.extend_from_slice(&v.y.to_le_bytes());
+                    request.extend_from_slice(&v.z.to_le_bytes());
+                }
+            }
+        }
 
         if let Err(e) = self.process.as_mut().unwrap().write_exact(&request) {
             return Err(FastAtomsError::mlip(format!(
@@ -674,7 +696,7 @@ impl Backend for WorkerBackend {
             )));
         }
 
-        let mut flags = [0u8; 2];
+        let mut flags = [0u8; 3];
         let mut energy_buf = [0u8; 8];
         let proc_ref = self.process.as_mut().unwrap();
         proc_ref
@@ -709,6 +731,33 @@ impl Backend for WorkerBackend {
                 prediction.stress[k] = f64::from_le_bytes(chunk.try_into().unwrap());
             }
             prediction.has_stress = true;
+        }
+        if flags[2] == 1 {
+            let mut bytes = vec![0u8; graph.natoms * 8];
+            proc_ref
+                .read_exact(&mut bytes)
+                .map_err(|e| FastAtomsError::mlip(e.to_string()))?;
+            let vals: Vec<f64> = bytes
+                .chunks_exact(8)
+                .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            prediction.magmoms = crate::core::atoms::MagneticMoments::Collinear(vals);
+        } else if flags[2] == 3 {
+            let mut bytes = vec![0u8; 3 * graph.natoms * 8];
+            proc_ref
+                .read_exact(&mut bytes)
+                .map_err(|e| FastAtomsError::mlip(e.to_string()))?;
+            let vals: Vec<crate::core::vec3::Vec3> = bytes
+                .chunks_exact(24)
+                .map(|c| {
+                    crate::core::vec3::Vec3::new(
+                        f64::from_le_bytes(c[0..8].try_into().unwrap()),
+                        f64::from_le_bytes(c[8..16].try_into().unwrap()),
+                        f64::from_le_bytes(c[16..24].try_into().unwrap()),
+                    )
+                })
+                .collect();
+            prediction.magmoms = crate::core::atoms::MagneticMoments::NonCollinear(vals);
         }
 
         Ok(prediction)
@@ -1058,6 +1107,9 @@ impl Calculator for MLIPCalculator {
         }
         if prediction.has_stress && periodic {
             self.state.results.stress = Some(prediction.stress);
+        }
+        if !prediction.magmoms.is_none() {
+            self.state.results.magmoms = prediction.magmoms;
         }
 
         let mut extra = Value::empty_map();

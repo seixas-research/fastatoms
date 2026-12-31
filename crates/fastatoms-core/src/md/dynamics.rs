@@ -559,29 +559,134 @@ impl Dynamics {
         if self.thermostat.is_some() {
             self.apply_thermostat(atoms, half)?;
         }
-        if let Some(ref bar) = self.barostat {
-            {
+
+        // Fast 1-eval/step time-reversible NPT splitting for Velocity Verlet:
+        // Thermostat(dt/2) -> BaroKick(dt/2) -> VelKick(dt/2, cached F) ->
+        // BaroDeform(dt/2) -> Drift(dt)+SHAKE -> BaroDeform(dt/2) ->
+        // [SINGLE force+stress eval] -> VelKick(dt/2)+RATTLE -> BaroKick(dt/2) -> Thermostat(dt/2)
+        let use_split_npt = self.barostat.is_some()
+            && self
+                .integrator
+                .as_ref()
+                .and_then(|i| i.lock().ok().map(|g| g.name() == "velocity_verlet"))
+                .unwrap_or(false);
+
+        if use_split_npt {
+            if let Some(ref bar) = self.barostat {
                 let mut g = bar
                     .lock()
                     .map_err(|_| FastAtomsError::runtime("barostat mutex poisoned"))?;
                 g.kick(atoms, half, &self.context)?;
             }
-            self.apply_barostat(atoms, dt)?;
+            let masses = atoms.masses();
+            let mut inv_mass = Vec::with_capacity(masses.len());
+            for (i, &m) in masses.iter().enumerate() {
+                if !(m > 0.0) {
+                    return Err(FastAtomsError::dynamics(format!(
+                        "atom {} has a non-positive mass, so it cannot be integrated",
+                        i
+                    )));
+                }
+                inv_mass.push(1.0 / m);
+            }
+            let forces_before = atoms.get_forces()?;
+            let mut velocities = atoms.velocities();
+            for i in 0..inv_mass.len() {
+                let s = half * inv_mass[i];
+                velocities[3 * i] += s * forces_before[3 * i];
+                velocities[3 * i + 1] += s * forces_before[3 * i + 1];
+                velocities[3 * i + 2] += s * forces_before[3 * i + 2];
+            }
+            atoms.set_velocities(&velocities)?;
+
+            let stress_in_deform = self
+                .barostat
+                .as_ref()
+                .and_then(|b| b.lock().ok().map(|g| g.uses_stress_in_deform()))
+                .unwrap_or(false);
+
+            if stress_in_deform {
+                // Single deform using cached stress before drift -> 1 eval/step!
+                self.apply_barostat(atoms, dt)?;
+            } else {
+                // Symmetric half-deform before and after drift (exact MTK splitting) -> 1 eval/step!
+                self.apply_barostat(atoms, half)?;
+            }
+            velocities = atoms.velocities();
+
+            let active_constraints = self.context.constraints.as_ref().filter(|c| !c.empty());
+            let reference = if active_constraints.is_some() {
+                atoms.positions().to_vec()
+            } else {
+                Vec::new()
+            };
+            if !atoms.has_constraints() {
+                let positions = atoms.positions_mut();
+                for (p, &v) in positions.iter_mut().zip(velocities.iter()) {
+                    *p += dt * v;
+                }
+            } else {
+                let mut moved = atoms.positions().to_vec();
+                for (m, &v) in moved.iter_mut().zip(velocities.iter()) {
+                    *m += dt * v;
+                }
+                atoms.move_to(&moved)?;
+            }
+            if let Some(c) = active_constraints {
+                c.shake(atoms, &reference, Some(&mut velocities), dt)?;
+                atoms.set_velocities(&velocities)?;
+            }
+
+            if !stress_in_deform {
+                self.apply_barostat(atoms, half)?;
+                velocities = atoms.velocities();
+            }
+
+            // Single calculator evaluation for both forces and stress at the new state
+            let forces_after = atoms.get_forces()?;
+            for i in 0..inv_mass.len() {
+                let s = half * inv_mass[i];
+                velocities[3 * i] += s * forces_after[3 * i];
+                velocities[3 * i + 1] += s * forces_after[3 * i + 1];
+                velocities[3 * i + 2] += s * forces_after[3 * i + 2];
+            }
+            if let Some(c) = active_constraints {
+                c.rattle(atoms, &mut velocities)?;
+            }
+            atoms.set_velocities(&velocities)?;
+
+            if let Some(ref bar) = self.barostat {
+                let mut g = bar
+                    .lock()
+                    .map_err(|_| FastAtomsError::runtime("barostat mutex poisoned"))?;
+                g.kick(atoms, half, &self.context)?;
+            }
+        } else {
+            if let Some(ref bar) = self.barostat {
+                {
+                    let mut g = bar
+                        .lock()
+                        .map_err(|_| FastAtomsError::runtime("barostat mutex poisoned"))?;
+                    g.kick(atoms, half, &self.context)?;
+                }
+                self.apply_barostat(atoms, dt)?;
+            }
+
+            if let Some(ref int) = self.integrator {
+                let mut g = int
+                    .lock()
+                    .map_err(|_| FastAtomsError::runtime("integrator mutex poisoned"))?;
+                g.step(atoms, &self.context)?;
+            }
+
+            if let Some(ref bar) = self.barostat {
+                let mut g = bar
+                    .lock()
+                    .map_err(|_| FastAtomsError::runtime("barostat mutex poisoned"))?;
+                g.kick(atoms, half, &self.context)?;
+            }
         }
 
-        if let Some(ref int) = self.integrator {
-            let mut g = int
-                .lock()
-                .map_err(|_| FastAtomsError::runtime("integrator mutex poisoned"))?;
-            g.step(atoms, &self.context)?;
-        }
-
-        if let Some(ref bar) = self.barostat {
-            let mut g = bar
-                .lock()
-                .map_err(|_| FastAtomsError::runtime("barostat mutex poisoned"))?;
-            g.kick(atoms, half, &self.context)?;
-        }
         if self.thermostat.is_some() {
             self.apply_thermostat(atoms, half)?;
         }
@@ -597,7 +702,14 @@ impl Dynamics {
         let temperature = atoms.temperature(Some(self.context.degrees_of_freedom));
         let volume = atoms.volume();
         let pressure = if self.track_pressure {
-            instantaneous_pressure(atoms)?
+            let mut p = instantaneous_pressure(atoms)?;
+            if let Some(ref c) = self.constraints {
+                if !c.empty() && volume > 0.0 {
+                    let s_c = c.constraint_stress(volume);
+                    p += -(s_c[(0, 0)] + s_c[(1, 1)] + s_c[(2, 2)]) / 3.0;
+                }
+            }
+            p
         } else {
             0.0
         };

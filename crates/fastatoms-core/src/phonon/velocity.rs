@@ -167,13 +167,18 @@ pub fn compute_velocity_matrix(phonons: &Phonons, q_frac: &Vec3) -> Result<Veloc
                 tmp[row * n + col] = acc;
             }
         }
-        // V = E^† * tmp scaled by 2π * conv^2 / (ν_ν + ν_ν')
-        // because ω = 2πν = 2π·conv·√λ and ∂D/∂k differentiates w.r.t. rad/Å.
+        // Gauge-consistent D-type Wigner velocity operator (Simoncelli, Marzari, Mauri 2022):
+        //   ⟨ν|∂D^D/∂k_γ|ν'⟩ = ⟨ν|∂D^C/∂k_γ|ν'⟩ + i (λ_ν - λ_{ν'}) ⟨ν|τ̂_γ|ν'⟩
+        // On the diagonal (ν = ν'), λ_ν - λ_ν = 0, so diagonal group velocities are unchanged;
+        // off-diagonal elements become strictly invariant under lattice-vector basis shifts.
+        let uc = phonons.unit_cell();
+        let nat = uc.size();
         for nu in 0..n {
             let f_nu = modes.frequencies[nu];
             if f_nu.abs() < 1e-4 {
                 continue;
             }
+            let lam_nu = modes.squared_frequencies[nu];
             for nup in 0..n {
                 let f_nup = modes.frequencies[nup];
                 if f_nup.abs() < 1e-4 {
@@ -186,6 +191,20 @@ pub fn compute_velocity_matrix(phonons: &Phonons, q_frac: &Vec3) -> Result<Veloc
                 let mut acc = Complex64::new(0.0, 0.0);
                 for row in 0..n {
                     acc += eigs[row * n + nu].conj() * tmp[row * n + nup];
+                }
+                if nu != nup {
+                    let lam_nup = modes.squared_frequencies[nup];
+                    let mut tau_elem = Complex64::new(0.0, 0.0);
+                    for kappa in 0..nat {
+                        let tau_g = uc.position(kappa)[gamma];
+                        for alpha in 0..3 {
+                            let idx = 3 * kappa + alpha;
+                            tau_elem += eigs[idx * n + nu].conj() * eigs[idx * n + nup] * tau_g;
+                        }
+                    }
+                    // +i * (λ_ν - λ_{ν'}) * ⟨ν|τ̂_γ|ν'⟩
+                    let corr = Complex64::new(0.0, lam_nu - lam_nup) * tau_elem;
+                    acc += corr;
                 }
                 out[gamma][(nu, nup)] = acc * (TAU * conv2 / f_sum);
             }

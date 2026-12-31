@@ -846,6 +846,51 @@ pub fn run_deck_make_optimizer(
     optimizer_arc_to_py(py, opt)
 }
 
+#[pyfunction]
+#[pyo3(signature = (atoms, initial_mode=None, fmax=1e-2, max_steps=200, dimer_separation=0.005, max_step=0.15, seed=42))]
+#[allow(clippy::too_many_arguments)]
+fn run_dimer<'py>(
+    py: Python<'py>,
+    atoms: &PyAtoms,
+    initial_mode: Option<&Bound<'_, PyAny>>,
+    fmax: f64,
+    max_steps: usize,
+    dimer_separation: f64,
+    max_step: f64,
+    seed: u64,
+) -> PyResult<Py<PyDict>> {
+    let mut working = atoms.to_core_cloned()?;
+    let n = working.size();
+    let mode_vec = match initial_mode.filter(|o| !o.is_none()) {
+        Some(obj) => Some(crate::helpers::as_flat_doubles(obj, n, 3, "initial_mode")?),
+        None => None,
+    };
+    let opts = fastatoms_core::optimize::dimer::DimerOptions {
+        dimer_separation,
+        fmax,
+        max_steps,
+        max_step,
+        seed,
+        ..Default::default()
+    };
+    let dimer = fastatoms_core::optimize::dimer::Dimer::new(opts);
+    let res = py.detach(|| dimer.run(&mut working, mode_vec.as_deref()));
+    if let Some(err) = take_stashed_py_err() {
+        return Err(err);
+    }
+    let out = res.map_err(to_py_err)?;
+    atoms.write_back(working)?;
+    let dict = PyDict::new(py);
+    dict.set_item("converged", out.converged)?;
+    dict.set_item("steps", out.steps)?;
+    dict.set_item("force_calls", out.force_calls)?;
+    dict.set_item("energy", out.energy)?;
+    dict.set_item("fmax", out.fmax)?;
+    dict.set_item("curvature", out.curvature)?;
+    dict.set_item("mode", crate::helpers::vec_to_array2(py, out.mode, n, 3)?)?;
+    Ok(dict.unbind())
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyStopReason>()?;
     m.add_class::<PyOptimizationStep>()?;
@@ -863,6 +908,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(registered_optimizers, m)?)?;
     m.add_function(wrap_pyfunction!(register_optimizer, m)?)?;
     m.add_function(wrap_pyfunction!(optimize, m)?)?;
+    m.add_function(wrap_pyfunction!(run_dimer, m)?)?;
     m.add("_optimizer_registry_cleanup", OptimizerRegistryCleanup)?;
     Ok(())
 }

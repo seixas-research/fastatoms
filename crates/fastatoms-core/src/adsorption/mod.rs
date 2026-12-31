@@ -367,42 +367,108 @@ pub mod sites {
                 }
             }
 
-            let mut fingerprints = Vec::with_capacity(sites.len());
-            for site in &sites {
-                let mut print = Vec::with_capacity(1 + 2 * n);
-                print.push(site.rtype as i64);
-                let mut neighbours_of: Vec<(f64, i32)> = (0..n)
-                    .map(|k| {
-                        (
-                            separation(&surface, site.position, surface.position(k)),
-                            surface.number(k),
-                        )
-                    })
-                    .collect();
-                neighbours_of
-                    .sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-                for (distance, number) in neighbours_of {
-                    print.push((distance / options.tolerance).round() as i64);
-                    print.push(number as i64);
+            // Deduplicate sites using exact 2D layer-group symmetry orbits when
+            // the slab is periodic, falling back to sorted distance fingerprints
+            // for non-periodic clusters or surfaces without detected symmetry.
+            let mut unique = Vec::new();
+            let mut equivalent: Vec<Vec<usize>> = Vec::new();
+            let mut used_symmetry = false;
+
+            let pbc = surface.pbc();
+            if (pbc[0] || pbc[1] || pbc[2]) && surface.cell().is_invertible() && !sites.is_empty() {
+                if let Ok(lg) = crate::symmetry::subperiodic::find_layer_group(
+                    &surface,
+                    options.tolerance.max(1e-3),
+                ) {
+                    if !lg.operations.is_empty() {
+                        used_symmetry = true;
+                        let cell = surface.cell();
+                        let inv_cell = *cell.inverse_matrix();
+                        let site_frac: Vec<Vec3> =
+                            sites.iter().map(|s| s.position * inv_cell).collect();
+                        let mut assigned = vec![None; sites.len()];
+
+                        for i in 0..sites.len() {
+                            if assigned[i].is_some() {
+                                continue;
+                            }
+                            let class_id = unique.len();
+                            unique.push(i);
+                            let mut orbit = Vec::new();
+                            for op in &lg.operations {
+                                // Only operations that preserve the exposed surface side (+normal)
+                                // map top-surface sites to equivalent top-surface sites.
+                                if op.rotation[(lg.normal_axis, lg.normal_axis)] < 0.5 {
+                                    continue;
+                                }
+                                let mapped = crate::symmetry::subperiodic::apply_layer_op(
+                                    op,
+                                    site_frac[i],
+                                    lg.normal_axis,
+                                );
+                                let mapped_cart = cell.cartesian(mapped);
+                                for j in i..sites.len() {
+                                    if assigned[j].is_some() || sites[j].rtype != sites[i].rtype {
+                                        continue;
+                                    }
+                                    if separation(&surface, mapped_cart, sites[j].position)
+                                        <= options.tolerance * 2.0
+                                    {
+                                        assigned[j] = Some(class_id);
+                                        sites[j].unique = class_id;
+                                        orbit.push(j);
+                                    }
+                                }
+                            }
+                            if assigned[i].is_none() {
+                                assigned[i] = Some(class_id);
+                                sites[i].unique = class_id;
+                                orbit.push(i);
+                            }
+                            orbit.sort_unstable();
+                            orbit.dedup();
+                            equivalent.push(orbit);
+                        }
+                    }
                 }
-                fingerprints.push(print);
             }
 
-            let mut seen: BTreeMap<Vec<i64>, usize> = BTreeMap::new();
-            let mut unique = Vec::new();
-            let mut equivalent = Vec::new();
-            for (k, fp) in fingerprints.into_iter().enumerate() {
-                let class_id = if let Some(&existing) = seen.get(&fp) {
-                    existing
-                } else {
-                    let id = unique.len();
-                    unique.push(k);
-                    equivalent.push(Vec::new());
-                    seen.insert(fp, id);
-                    id
-                };
-                sites[k].unique = class_id;
-                equivalent[class_id].push(k);
+            if !used_symmetry {
+                let mut fingerprints = Vec::with_capacity(sites.len());
+                for site in &sites {
+                    let mut print = Vec::with_capacity(1 + 2 * n);
+                    print.push(site.rtype as i64);
+                    let mut neighbours_of: Vec<(f64, i32)> = (0..n)
+                        .map(|k| {
+                            (
+                                separation(&surface, site.position, surface.position(k)),
+                                surface.number(k),
+                            )
+                        })
+                        .collect();
+                    neighbours_of
+                        .sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    for (distance, number) in neighbours_of {
+                        print.push((distance / options.tolerance).round() as i64);
+                        print.push(number as i64);
+                    }
+                    fingerprints.push(print);
+                }
+
+                let mut seen: BTreeMap<Vec<i64>, usize> = BTreeMap::new();
+                for (k, fp) in fingerprints.into_iter().enumerate() {
+                    let class_id = if let Some(&existing) = seen.get(&fp) {
+                        existing
+                    } else {
+                        let id = unique.len();
+                        unique.push(k);
+                        equivalent.push(Vec::new());
+                        seen.insert(fp, id);
+                        id
+                    };
+                    sites[k].unique = class_id;
+                    equivalent[class_id].push(k);
+                }
             }
 
             Ok(Self {

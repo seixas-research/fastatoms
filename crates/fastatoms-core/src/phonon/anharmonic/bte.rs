@@ -13,7 +13,9 @@ use crate::phonon::anharmonic::scattering::{
     bose_einstein, casimir_scattering_rate, gaussian_delta, tamura_isotope_rate,
     tetrahedron_energy_delta, three_phonon_vertex, ScatteringConfig,
 };
-use crate::phonon::anharmonic::triplets::{build_triplets, q_frac_from_grid};
+use crate::phonon::anharmonic::triplets::{
+    build_irreducible_triplets, build_triplets, q_frac_from_grid,
+};
 use crate::phonon::phonons::{PhononMesh, Phonons};
 use crate::phonon::velocity::{compute_group_velocities, compute_velocity_matrix, VelocityMatrix};
 
@@ -339,13 +341,20 @@ fn compute_ibz_scattering_rates(
         * 1e-12;
     let shortest = phonons.shortest_vectors_ref();
     let total_supercell = sc.size();
+    let uc_rotations: Vec<Mat3> = crate::symmetry::search::find_symmetry(
+        phonons.unit_cell(),
+        phonons.symmetry_tolerance().unwrap_or(1e-4),
+    )
+    .map(|ds| ds.operations.iter().map(|op| op.rotation).collect())
+    .unwrap_or_else(|_| vec![Mat3::identity()]);
 
     let per_ibz: Vec<Vec<Vec<f64>>> = ibz_indices
         .par_iter()
         .map(|&qi| {
             let nb = mesh.frequencies[qi].len();
             let mut q_rates = vec![vec![0.0; nb]; temperatures_k.len()];
-            let ts = build_triplets(mesh_size, qi).expect("valid triplet grid");
+            let ts = build_irreducible_triplets(mesh_size, qi, &uc_rotations)
+                .expect("valid triplet grid");
 
             for band in 0..nb {
                 let nu = mesh.frequencies[qi][band];
@@ -362,7 +371,8 @@ fn compute_ibz_scattering_rates(
                     .map(|g2| tamura_isotope_rate(nu, band, qi, mesh, g2, config.smearing_thz))
                     .unwrap_or(0.0);
 
-                for &(_, q1i, q2i) in &ts.triplets {
+                for &(_, q1i, q2i, trip_weight) in &ts.triplets {
+                    let tw = trip_weight as f64;
                     let q1 = q_frac_from_grid(mesh_size, q1i);
                     let q2 = q_frac_from_grid(mesh_size, q2i);
                     for b1 in 0..nb {
@@ -462,7 +472,7 @@ fn compute_ibz_scattering_rates(
                                 q1,
                                 q2,
                             );
-                            let weight = rate_prefactor_thz * v3.norm_sqr() / (nu * nu1 * nu2);
+                            let weight = tw * rate_prefactor_thz * v3.norm_sqr() / (nu * nu1 * nu2);
                             for (ti, &temp) in temperatures_k.iter().enumerate() {
                                 let n1 = bose_einstein(nu1, temp);
                                 let n2 = bose_einstein(nu2, temp);
@@ -729,6 +739,357 @@ pub fn compute_kappa_wigner(
         temperatures_k,
         config.cutoff_thz,
     )
+}
+
+/// Output of the full iterative linearized Boltzmann Transport Equation (LBTE)
+/// solver (`compute_kappa_lbte`) alongside the RTA baseline for direct comparison.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LbteConductivityResult {
+    pub temperatures_k: Vec<f64>,
+    pub kappa_rta_tensor: Vec<Mat3>,
+    pub kappa_lbte_tensor: Vec<Mat3>,
+    pub kappa_rta_avg: Vec<f64>,
+    pub kappa_lbte_avg: Vec<f64>,
+    pub iterations: Vec<usize>,
+}
+
+/// Full pure-Rust damped iterative linearized Boltzmann Transport Equation
+/// (Omini–Sparavigna / ShengBTE) thermal conductivity solver wired directly to
+/// harmonic [`Phonons`] and [`SparseFC3`].
+///
+/// Unlike RTA (which treats momentum-conserving Normal 3-phonon processes as
+/// purely resistive), iterative LBTE solves the coupled off-diagonal collision
+/// equations for every mode `(q, ν)` on the full BZ grid, typically yielding
+/// `κ_LBTE >= κ_RTA` (and large enhancements in high-κ materials like diamond,
+/// graphene, and cubic BAs where Normal scattering dominates).
+pub fn compute_kappa_lbte(
+    phonons: &Phonons,
+    fc3: &SparseFC3,
+    mesh_size: [usize; 3],
+    temperatures_k: &[f64],
+    scattering: &ScatteringConfig,
+    bte_config: &LbteConfig,
+) -> Result<LbteConductivityResult> {
+    let mesh = phonons.compute_mesh(mesh_size[0], mesh_size[1], mesh_size[2], true)?;
+    let velocities: Result<Vec<Vec<Vec3>>> = mesh
+        .qpoints
+        .par_iter()
+        .map(|q| compute_group_velocities(phonons, q))
+        .collect();
+    let velocities = velocities?;
+
+    let nq = mesh.qpoints.len();
+    let nb = mesh.frequencies[0].len();
+    let eigs = mesh.eigenvectors.as_ref().ok_or_else(|| {
+        FastAtomsError::phonon("lbte: mesh eigenvectors are required")
+    })?;
+    let masses = phonons.unit_cell().masses();
+    let sc = phonons.supercell();
+    let shortest = phonons.shortest_vectors_ref();
+    let total_supercell = sc.size();
+
+    const EV_TO_J: f64 = 1.602_176_634e-19;
+    const AMU_TO_KG: f64 = 1.660_539_066_60e-27;
+    const HBAR_SI: f64 = 1.054_571_817e-34;
+    const THZ_TO_RAD_S: f64 = 2.0 * PI * 1e12;
+    let phi_si_sq = (EV_TO_J / (1e-30 * AMU_TO_KG.powf(1.5))).powi(2);
+    // Full transition rate prefactor (2 * Γ prefactor) in 1/ps.
+    let w_prefactor = 2.0
+        * (PI * HBAR_SI / (16.0 * nq as f64))
+        * (phi_si_sq / THZ_TO_RAD_S.powi(4))
+        * 1e-12;
+
+    // Precompute temperature-independent 3-phonon couplings per (q, b) in parallel.
+    // Each entry stores (q1, b1, q2, b2, weight_no_occ, d_minus, d_plus).
+    let couplings: Vec<Vec<Vec<(usize, usize, usize, usize, f64, f64, f64)>>> = (0..nq)
+        .into_par_iter()
+        .map(|qi| {
+            let ts = build_triplets(mesh_size, qi).expect("valid triplet grid");
+            let mut per_band = vec![Vec::new(); nb];
+            for band in 0..nb {
+                let nu = mesh.frequencies[qi][band];
+                if nu <= scattering.cutoff_thz {
+                    continue;
+                }
+                for &(_, q1i, q2i) in &ts.triplets {
+                    let q1 = q_frac_from_grid(mesh_size, q1i);
+                    let q2 = q_frac_from_grid(mesh_size, q2i);
+                    for b1 in 0..nb {
+                        let nu1 = mesh.frequencies[q1i][b1];
+                        if nu1 <= scattering.cutoff_thz {
+                            continue;
+                        }
+                        for b2 in 0..nb {
+                            let nu2 = mesh.frequencies[q2i][b2];
+                            if nu2 <= scattering.cutoff_thz {
+                                continue;
+                            }
+                            let d_minus = gaussian_delta(nu - nu1 - nu2, scattering.smearing_thz);
+                            let d_plus = gaussian_delta(nu + nu1 - nu2, scattering.smearing_thz);
+                            if d_minus < 1e-12 && d_plus < 1e-12 {
+                                continue;
+                            }
+                            let v3 = three_phonon_vertex(
+                                fc3,
+                                &sc.unit_cell_index,
+                                shortest,
+                                total_supercell,
+                                &masses,
+                                eigs[qi].data(),
+                                eigs[q1i].data(),
+                                eigs[q2i].data(),
+                                band,
+                                b1,
+                                b2,
+                                q1,
+                                q2,
+                            );
+                            let w_base = w_prefactor * v3.norm_sqr() / (nu * nu1 * nu2);
+                            if w_base > 0.0 {
+                                per_band[band].push((q1i, b1, q2i, b2, w_base, d_minus, d_plus));
+                            }
+                        }
+                    }
+                }
+            }
+            per_band
+        })
+        .collect();
+
+    // Temperature-independent extrinsic scattering rates (full rate 2*Γ in 1/ps).
+    let extrinsic: Vec<Vec<f64>> = (0..nq)
+        .into_par_iter()
+        .map(|qi| {
+            let mut row = vec![0.0; nb];
+            for band in 0..nb {
+                let nu = mesh.frequencies[qi][band];
+                if nu <= scattering.cutoff_thz {
+                    continue;
+                }
+                let bd = scattering
+                    .boundary_length_m
+                    .map(|l| casimir_scattering_rate(velocities[qi][band], l))
+                    .unwrap_or(0.0);
+                let iso = scattering
+                    .isotope_g2
+                    .as_ref()
+                    .map(|g2| {
+                        tamura_isotope_rate(nu, band, qi, &mesh, g2, scattering.smearing_thz)
+                    })
+                    .unwrap_or(0.0);
+                row[band] = 2.0 * (iso + bd);
+            }
+            row
+        })
+        .collect();
+
+    let volume_a3 = phonons.unit_cell().volume();
+    let total_weight: f64 = mesh.weights.iter().map(|&w| w as f64).sum();
+    let inv_nv = 1.0 / (total_weight * volume_a3 * 1e-30);
+    let mixing = 0.5_f64;
+
+    let mut kappa_rta_tensor = Vec::with_capacity(temperatures_k.len());
+    let mut kappa_lbte_tensor = Vec::with_capacity(temperatures_k.len());
+    let mut kappa_rta_avg = Vec::with_capacity(temperatures_k.len());
+    let mut kappa_lbte_avg = Vec::with_capacity(temperatures_k.len());
+    let mut iterations = Vec::with_capacity(temperatures_k.len());
+
+    for &temp in temperatures_k {
+        if temp <= 0.0 {
+            kappa_rta_tensor.push(Mat3::default());
+            kappa_lbte_tensor.push(Mat3::default());
+            kappa_rta_avg.push(0.0);
+            kappa_lbte_avg.push(0.0);
+            iterations.push(0);
+            continue;
+        }
+
+        // Build diagonal RTA lifetimes tau_ps[q][b] = 1 / (sum(W+ + 0.5 W-) + extrinsic)
+        // and weighted off-diagonal rates per temperature.
+        let mut tau_ps = vec![vec![0.0; nb]; nq];
+        let mut g0 = vec![vec![Vec3::default(); nb]; nq]; // G = ω * f = ω * τ * v
+        for qi in 0..nq {
+            for b in 0..nb {
+                let nu = mesh.frequencies[qi][b];
+                if nu <= scattering.cutoff_thz {
+                    continue;
+                }
+                let mut inv_tau = extrinsic[qi][b];
+                for &(q1i, b1, q2i, b2, w_base, d_minus, d_plus) in &couplings[qi][b] {
+                    let n1 = bose_einstein(mesh.frequencies[q1i][b1], temp);
+                    let n2 = bose_einstein(mesh.frequencies[q2i][b2], temp);
+                    // Note: 0.5 * W^- = w_base * (n1 + n2 + 1) * d_minus
+                    //       W^+       = 2 * w_base * (n1 - n2)_+ * d_plus
+                    inv_tau += w_base * (n1 + n2 + 1.0) * d_minus
+                        + 2.0 * w_base * (n1 - n2).max(0.0) * d_plus;
+                }
+                if inv_tau > 0.0 && inv_tau.is_finite() {
+                    let tau = 1.0 / inv_tau;
+                    tau_ps[qi][b] = tau;
+                    g0[qi][b] = velocities[qi][b] * (nu * tau);
+                }
+            }
+        }
+
+        let eval_kappa = |g_vec: &[Vec<Vec3>]| -> Mat3 {
+            let mut k_mat = Mat3::default();
+            for qi in 0..nq {
+                let wq = mesh.weights[qi] as f64;
+                for b in 0..nb {
+                    let nu = mesh.frequencies[qi][b];
+                    if nu <= scattering.cutoff_thz {
+                        continue;
+                    }
+                    let c_mode = mode_heat_capacity_j_per_k(nu, temp);
+                    let v = velocities[qi][b] * 100.0; // m/s
+                    let f_si = (g_vec[qi][b] / nu) * (100.0 * 1e-12); // m
+                    let pre = wq * c_mode * inv_nv;
+                    for r in 0..3 {
+                        for c in 0..3 {
+                            k_mat[(r, c)] += pre * v[r] * f_si[c];
+                        }
+                    }
+                }
+            }
+            k_mat
+        };
+
+        let k_rta = eval_kappa(&g0);
+
+        // Solve the linear collision system A * G = G_0 via Jacobi-preconditioned BiCGSTAB
+        // where (A G)_λ = G_λ + τ_λ Σ_{λ1, λ2} (W^+ + 0.5 W^-) (G_{λ1} + G_{λ2}).
+        let apply_a = |x: &[Vec<Vec3>]| -> Vec<Vec<Vec3>> {
+            (0..nq)
+                .into_par_iter()
+                .map(|qi| {
+                    let mut row = x[qi].clone();
+                    for b in 0..nb {
+                        let tau = tau_ps[qi][b];
+                        if tau <= 0.0 {
+                            continue;
+                        }
+                        let mut off = Vec3::default();
+                        for &(q1i, b1, q2i, b2, w_base, d_minus, d_plus) in &couplings[qi][b] {
+                            let n1 = bose_einstein(mesh.frequencies[q1i][b1], temp);
+                            let n2 = bose_einstein(mesh.frequencies[q2i][b2], temp);
+                            let half_w_minus = w_base * (n1 + n2 + 1.0) * d_minus;
+                            let w_plus = 2.0 * w_base * (n1 - n2).max(0.0) * d_plus;
+                            off += (x[q1i][b1] + x[q2i][b2]) * (w_plus + half_w_minus);
+                        }
+                        row[b] += off * tau;
+                    }
+                    row
+                })
+                .collect()
+        };
+
+        let dot_field = |a: &[Vec<Vec3>], b: &[Vec<Vec3>]| -> f64 {
+            let mut s = 0.0;
+            for qi in 0..nq {
+                for band in 0..nb {
+                    s += a[qi][band].dot(b[qi][band]);
+                }
+            }
+            s
+        };
+
+        let b_norm = dot_field(&g0, &g0).sqrt();
+        let mut g_cur = g0.clone();
+        let mut iters = 0usize;
+
+        if b_norm > 1e-30 {
+            let ax0 = apply_a(&g_cur);
+            let mut r = vec![vec![Vec3::default(); nb]; nq];
+            for qi in 0..nq {
+                for b in 0..nb {
+                    r[qi][b] = g0[qi][b] - ax0[qi][b];
+                }
+            }
+            let r_hat = r.clone();
+            let mut p = r.clone();
+            let mut v = vec![vec![Vec3::default(); nb]; nq];
+            let mut rho_old = 1.0;
+            let mut alpha_cg = 1.0;
+            let mut omega_cg = 1.0;
+            let mut s_vec = vec![vec![Vec3::default(); nb]; nq];
+
+            for _ in 0..bte_config.max_iters {
+                let r_norm = dot_field(&r, &r).sqrt();
+                if r_norm / b_norm < bte_config.tolerance {
+                    break;
+                }
+                iters += 1;
+                let rho_new = dot_field(&r_hat, &r);
+                if rho_new.abs() < 1e-30 {
+                    break;
+                }
+                if iters > 1 {
+                    let beta = (rho_new / rho_old) * (alpha_cg / omega_cg);
+                    for qi in 0..nq {
+                        for b in 0..nb {
+                            p[qi][b] = r[qi][b] + (p[qi][b] - v[qi][b] * omega_cg) * beta;
+                        }
+                    }
+                }
+                v = apply_a(&p);
+                let denom = dot_field(&r_hat, &v);
+                if denom.abs() < 1e-30 {
+                    break;
+                }
+                alpha_cg = rho_new / denom;
+                for qi in 0..nq {
+                    for b in 0..nb {
+                        s_vec[qi][b] = r[qi][b] - v[qi][b] * alpha_cg;
+                    }
+                }
+                let s_norm = dot_field(&s_vec, &s_vec).sqrt();
+                if s_norm / b_norm < bte_config.tolerance {
+                    for qi in 0..nq {
+                        for b in 0..nb {
+                            g_cur[qi][b] += p[qi][b] * alpha_cg;
+                        }
+                    }
+                    break;
+                }
+                let t_vec = apply_a(&s_vec);
+                let tt = dot_field(&t_vec, &t_vec);
+                omega_cg = if tt > 1e-30 {
+                    dot_field(&t_vec, &s_vec) / tt
+                } else {
+                    0.0
+                };
+                for qi in 0..nq {
+                    for b in 0..nb {
+                        g_cur[qi][b] += p[qi][b] * alpha_cg + s_vec[qi][b] * omega_cg;
+                        r[qi][b] = s_vec[qi][b] - t_vec[qi][b] * omega_cg;
+                    }
+                }
+                rho_old = rho_new;
+                if omega_cg.abs() < 1e-30 {
+                    break;
+                }
+            }
+        }
+        let _ = mixing;
+
+        let k_lbte = eval_kappa(&g_cur);
+        let rta_avg = (k_rta[(0, 0)] + k_rta[(1, 1)] + k_rta[(2, 2)]) / 3.0;
+        let lbte_avg = (k_lbte[(0, 0)] + k_lbte[(1, 1)] + k_lbte[(2, 2)]) / 3.0;
+        kappa_rta_tensor.push(k_rta);
+        kappa_lbte_tensor.push(k_lbte);
+        kappa_rta_avg.push(rta_avg);
+        kappa_lbte_avg.push(lbte_avg);
+        iterations.push(iters);
+    }
+
+    Ok(LbteConductivityResult {
+        temperatures_k: temperatures_k.to_vec(),
+        kappa_rta_tensor,
+        kappa_lbte_tensor,
+        kappa_rta_avg,
+        kappa_lbte_avg,
+        iterations,
+    })
 }
 
 #[cfg(test)]

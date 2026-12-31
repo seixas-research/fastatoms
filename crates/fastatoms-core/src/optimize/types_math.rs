@@ -146,6 +146,24 @@ pub mod vector_math {
         Ok(largest)
     }
 
+    /// Row-norm for 3D chunks plus Euclidean norm of any trailing scalar DOFs,
+    /// enabling `Optimizer::minimize()` on arbitrary N-D vectors while matching
+    /// `max_row_norm` identically when `v.len() % 3 == 0`.
+    pub fn max_general_norm(v: &[f64]) -> f64 {
+        let mut largest = 0.0f64;
+        let chunks = v.chunks_exact(3);
+        let rem = chunks.remainder();
+        for chunk in chunks {
+            let n = (chunk[0] * chunk[0] + chunk[1] * chunk[1] + chunk[2] * chunk[2]).sqrt();
+            largest = largest.max(n);
+        }
+        if !rem.is_empty() {
+            let r = rem.iter().map(|&x| x * x).sum::<f64>().sqrt();
+            largest = largest.max(r);
+        }
+        largest
+    }
+
     pub fn max_row_norm_range(v: &[f64], begin: usize, end: usize) -> f64 {
         let mut largest = 0.0f64;
         for row in begin..end {

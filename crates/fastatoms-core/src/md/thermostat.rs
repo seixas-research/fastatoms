@@ -2,7 +2,7 @@ use std::any::Any;
 use std::sync::{Arc, Mutex};
 
 use rand::RngCore;
-use rand_distr::{Distribution, StandardNormal};
+use rand_distr::{Distribution, Gamma, StandardNormal};
 use rand_mt::Mt64;
 
 use crate::core::atoms::Atoms;
@@ -127,7 +127,8 @@ impl Thermostat for BerendsenThermostat {
         }
 
         let tau = self.time_constant_fs()? * units::fs;
-        let mut factor = (1.0 + (dt / tau) * (target / current - 1.0)).sqrt();
+        let radicand = (1.0 + (dt / tau) * (target / current - 1.0)).max(0.0);
+        let mut factor = radicand.sqrt();
 
         let limit = find_param(&self.parameters, "max_scale").value_or_f64(1.25)?;
         factor = factor.clamp(1.0 / limit, limit);
@@ -163,7 +164,7 @@ impl Thermostat for BerendsenThermostat {
 #[derive(Clone, Debug)]
 pub struct NoseThermostat {
     parameters: Value,
-    s: f64,
+    eta: f64,
     friction: f64,
 }
 
@@ -171,7 +172,7 @@ impl NoseThermostat {
     pub fn new(parameters: Value) -> Result<Self> {
         Ok(Self {
             parameters: normalize_parameters(parameters)?,
-            s: 1.0,
+            eta: 0.0,
             friction: 0.0,
         })
     }
@@ -181,7 +182,11 @@ impl NoseThermostat {
     }
 
     pub fn s(&self) -> f64 {
-        self.s
+        self.eta.exp()
+    }
+
+    pub fn eta(&self) -> f64 {
+        self.eta
     }
 
     pub fn friction(&self) -> f64 {
@@ -194,7 +199,7 @@ impl NoseThermostat {
             return Ok(given);
         }
         let tau = self.time_constant_fs()? * units::fs;
-        let g = (context.degrees_of_freedom as f64) + 1.0;
+        let g = (context.degrees_of_freedom as f64).max(1.0);
         Ok(g * units::kB * context.temperature * tau * tau)
     }
 }
@@ -205,7 +210,7 @@ impl Thermostat for NoseThermostat {
     }
 
     fn begin(&mut self, _atoms: &Atoms, _context: &DynamicsContext) -> Result<()> {
-        self.s = 1.0;
+        self.eta = 0.0;
         self.friction = 0.0;
         Ok(())
     }
@@ -224,7 +229,7 @@ impl Thermostat for NoseThermostat {
             return Err(self.fail("the thermostat mass must be positive"));
         }
 
-        let g = (context.degrees_of_freedom as f64) + 1.0;
+        let g = (context.degrees_of_freedom as f64).max(1.0);
         let target = g * units::kB * context.temperature;
 
         let mut kinetic = atoms.kinetic_energy();
@@ -234,7 +239,8 @@ impl Thermostat for NoseThermostat {
         scale_velocities(atoms, factor)?;
         kinetic *= factor * factor;
 
-        self.s *= (self.friction * dt).exp();
+        // Track eta = ln(s) directly to avoid exponential overflow/underflow.
+        self.eta += self.friction * dt;
         self.friction += 0.5 * dt * (2.0 * kinetic - target) / q;
         Ok(VelocityUpdate {
             factor,
@@ -244,9 +250,8 @@ impl Thermostat for NoseThermostat {
 
     fn conserved_energy(&self, context: &DynamicsContext) -> Result<f64> {
         let q = self.mass(context)?;
-        let g = (context.degrees_of_freedom as f64) + 1.0;
-        Ok(0.5 * q * self.friction * self.friction
-            + g * units::kB * context.temperature * self.s.ln())
+        let g = (context.degrees_of_freedom as f64).max(1.0);
+        Ok(0.5 * q * self.friction * self.friction + g * units::kB * context.temperature * self.eta)
     }
 
     fn parameters(&self) -> &Value {
@@ -308,7 +313,12 @@ impl NoseHooverThermostat {
 
         let given = find_param(&self.parameters, "mass").value_or_f64(0.0)?;
         if given > 0.0 {
-            q.fill(given);
+            let dof = (context.degrees_of_freedom as f64).max(1.0);
+            q[0] = given;
+            let chain_q = (given / dof).max(1e-12);
+            for slot in q.iter_mut().skip(1) {
+                *slot = chain_q;
+            }
         }
         Ok(q)
     }
@@ -349,9 +359,15 @@ impl Thermostat for NoseHooverThermostat {
 
         let kt = units::kB * context.temperature;
         let target = (context.degrees_of_freedom as f64) * kt;
-        let half = 0.5 * dt;
+        let n_steps = find_param(&self.parameters, "n_steps")
+            .value_or_i64(1)?
+            .max(1) as usize;
+        // 3rd-order Yoshida-Suzuki weights (Martyna-Tuckerman-Tobias-Klein 1996)
+        let ys_w1 = 1.0 / (2.0 - 2.0_f64.cbrt());
+        let ys_weights = [ys_w1, 1.0 - 2.0 * ys_w1, ys_w1];
 
         let mut kinetic = atoms.kinetic_energy();
+        let mut total_factor = 1.0;
         let mut g = vec![0.0; m];
 
         let refresh_forces = |current_kinetic: f64, friction: &[f64], g: &mut [f64]| {
@@ -361,33 +377,42 @@ impl Thermostat for NoseHooverThermostat {
             }
         };
 
-        // inward sweep
-        refresh_forces(kinetic, &self.friction, &mut g);
-        self.friction[m - 1] += g[m - 1] * half;
-        for j in (0..m - 1).rev() {
-            let damping = (-self.friction[j + 1] * 0.25 * dt).exp();
-            self.friction[j] = (self.friction[j] * damping + g[j] * half) * damping;
-        }
+        let sub_dt_base = dt / (n_steps as f64);
+        for _ in 0..n_steps {
+            for &w in &ys_weights {
+                let sub_dt = sub_dt_base * w;
+                let half = 0.5 * sub_dt;
 
-        // physical velocities
-        let factor = (-self.friction[0] * dt).exp();
-        scale_velocities(atoms, factor)?;
-        kinetic *= factor * factor;
-        for j in 0..m {
-            self.position[j] += self.friction[j] * dt;
-        }
+                // inward sweep
+                refresh_forces(kinetic, &self.friction, &mut g);
+                self.friction[m - 1] += g[m - 1] * half;
+                for j in (0..m - 1).rev() {
+                    let damping = (-self.friction[j + 1] * 0.25 * sub_dt).exp();
+                    self.friction[j] = (self.friction[j] * damping + g[j] * half) * damping;
+                }
 
-        // outward sweep
-        refresh_forces(kinetic, &self.friction, &mut g);
-        for j in 0..(m - 1) {
-            let damping = (-self.friction[j + 1] * 0.25 * dt).exp();
-            self.friction[j] = (self.friction[j] * damping + g[j] * half) * damping;
-            g[j + 1] = (q[j] * self.friction[j] * self.friction[j] - kt) / q[j + 1];
+                // physical velocities
+                let factor = (-self.friction[0] * sub_dt).exp();
+                total_factor *= factor;
+                kinetic *= factor * factor;
+                for j in 0..m {
+                    self.position[j] += self.friction[j] * sub_dt;
+                }
+
+                // outward sweep
+                refresh_forces(kinetic, &self.friction, &mut g);
+                for j in 0..(m - 1) {
+                    let damping = (-self.friction[j + 1] * 0.25 * sub_dt).exp();
+                    self.friction[j] = (self.friction[j] * damping + g[j] * half) * damping;
+                    g[j + 1] = (q[j] * self.friction[j] * self.friction[j] - kt) / q[j + 1];
+                }
+                self.friction[m - 1] += g[m - 1] * half;
+            }
         }
-        self.friction[m - 1] += g[m - 1] * half;
+        scale_velocities(atoms, total_factor)?;
 
         Ok(VelocityUpdate {
-            factor,
+            factor: total_factor,
             shift: Vec::new(),
         })
     }
@@ -549,6 +574,140 @@ impl Thermostat for LangevinThermostat {
 }
 
 // ---------------------------------------------------------------------------
+// CSVR (Bussi-Donadio-Parrinello 2007 canonical velocity rescaling)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct CsvrThermostat {
+    parameters: Value,
+    generator: Mt64,
+    heat: f64,
+}
+
+impl CsvrThermostat {
+    pub fn new(parameters: Value) -> Result<Self> {
+        Ok(Self {
+            parameters: normalize_parameters(parameters)?,
+            generator: Mt64::new(0),
+            heat: 0.0,
+        })
+    }
+
+    fn fail(&self, message: &str) -> FastAtomsError {
+        FastAtomsError::dynamics(format!("{} thermostat: {}", self.name(), message))
+    }
+
+    pub fn heat(&self) -> f64 {
+        self.heat
+    }
+}
+
+impl Thermostat for CsvrThermostat {
+    fn name(&self) -> &str {
+        "csvr"
+    }
+
+    fn begin(&mut self, _atoms: &Atoms, _context: &DynamicsContext) -> Result<()> {
+        let seed = find_param(&self.parameters, "seed").value_or_i64(0)?;
+        let seed_u64 = if seed != 0 {
+            seed as u64
+        } else {
+            rand::thread_rng().next_u64()
+        };
+        self.generator = Mt64::new(seed_u64);
+        self.heat = 0.0;
+        Ok(())
+    }
+
+    fn apply(
+        &mut self,
+        atoms: &mut Atoms,
+        dt: f64,
+        context: &DynamicsContext,
+    ) -> Result<VelocityUpdate> {
+        if !(context.temperature > 0.0) {
+            return Err(self.fail("a target temperature is required"));
+        }
+        let dof = context.degrees_of_freedom.max(1) as usize;
+        let tau = self.time_constant_fs()? * units::fs;
+        let c = (-dt / tau).exp();
+        let k_target = 0.5 * (dof as f64) * units::kB * context.temperature;
+        let k_before = atoms.kinetic_energy();
+
+        if !(k_before > 1e-30) {
+            // Draw small thermal kick when starting from zero velocities.
+            let masses = atoms.masses();
+            let mut v = vec![0.0; 3 * atoms.size()];
+            let scale = (1.0 - c).max(0.0).sqrt();
+            for i in 0..atoms.size() {
+                if !(masses[i] > 0.0) {
+                    return Err(self.fail(&format!("atom {} has a non-positive mass", i)));
+                }
+                let sigma = scale * (units::kB * context.temperature / masses[i]).sqrt();
+                for a in 0..3 {
+                    let z: f64 = StandardNormal.sample(&mut self.generator);
+                    v[3 * i + a] = sigma * z;
+                }
+            }
+            atoms.set_velocities(&v)?;
+            if context.fix_center_of_mass {
+                atoms.zero_center_of_mass_momentum();
+            }
+            self.heat -= atoms.kinetic_energy() - k_before;
+            return Ok(VelocityUpdate {
+                factor: 0.0,
+                shift: atoms.velocities(),
+            });
+        }
+
+        // Exact Bussi-Donadio-Parrinello (2007) Eq. (A7):
+        // K_new = K * [ c + (1-c) * K_target / (Nf * K) * (R1^2 + S_{Nf-1})
+        //             + 2 * R1 * sqrt(c * (1-c) * K_target / (Nf * K)) ]
+        let r1: f64 = StandardNormal.sample(&mut self.generator);
+        let sum_sq = if dof > 1 {
+            let gamma_dist = Gamma::new(0.5 * ((dof - 1) as f64), 2.0)
+                .map_err(|e| self.fail(&format!("gamma distribution error: {}", e)))?;
+            gamma_dist.sample(&mut self.generator)
+        } else {
+            0.0
+        };
+        let ratio = (1.0 - c) * k_target / ((dof as f64) * k_before);
+        let alpha2 = (c + ratio * (r1 * r1 + sum_sq) + 2.0 * r1 * (c * ratio).sqrt()).max(0.0);
+        let sign = if r1 + (c / ratio.max(1e-300)).sqrt() >= 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
+        let factor = sign * alpha2.sqrt();
+
+        scale_velocities(atoms, factor)?;
+        let k_after = atoms.kinetic_energy();
+        self.heat -= k_after - k_before;
+
+        Ok(VelocityUpdate {
+            factor,
+            shift: Vec::new(),
+        })
+    }
+
+    fn conserved_energy(&self, _context: &DynamicsContext) -> Result<f64> {
+        Ok(self.heat)
+    }
+
+    fn parameters(&self) -> &Value {
+        &self.parameters
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Factory
 // ---------------------------------------------------------------------------
 
@@ -562,6 +721,9 @@ pub fn make_thermostat(
         "berendsen" => Ok(Some(Arc::new(Mutex::new(BerendsenThermostat::new(
             parameters,
         )?)))),
+        "csvr" | "bussi" | "vrescale" => {
+            Ok(Some(Arc::new(Mutex::new(CsvrThermostat::new(parameters)?))))
+        }
         "langevin" => Ok(Some(Arc::new(Mutex::new(LangevinThermostat::new(
             parameters,
         )?)))),
@@ -570,7 +732,7 @@ pub fn make_thermostat(
             Mutex::new(NoseHooverThermostat::new(parameters)?),
         ))),
         _ => Err(FastAtomsError::dynamics(format!(
-            "unknown thermostat '{}'; use berendsen, langevin, nose or nose_hoover",
+            "unknown thermostat '{}'; use berendsen, csvr, langevin, nose or nose_hoover",
             name
         ))),
     }
@@ -579,6 +741,7 @@ pub fn make_thermostat(
 pub fn thermostat_names() -> Vec<String> {
     vec![
         "berendsen".to_string(),
+        "csvr".to_string(),
         "langevin".to_string(),
         "nose".to_string(),
         "nose_hoover".to_string(),

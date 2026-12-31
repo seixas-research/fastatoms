@@ -126,7 +126,7 @@ def test_integrator_objects_and_errors():
     assert fa.make_integrator("leapfrog").is_symplectic
     with pytest.raises(fa.DynamicsError):
         fa.make_integrator("runge_kutta")
-    assert set(fa.integrator_names()) == {"euler", "leapfrog", "velocity_verlet"}
+    assert set(fa.integrator_names()) == {"baoab", "euler", "leapfrog", "velocity_verlet"}
 
     # The pieces can also be assigned as objects.
     md = fa.Dynamics(timestep=2.0)
@@ -208,7 +208,7 @@ def test_nose_hoover_chains():
 
 
 def test_thermostat_names():
-    assert set(fa.thermostat_names()) == {"berendsen", "langevin", "nose", "nose_hoover"}
+    assert set(fa.thermostat_names()) == {"berendsen", "csvr", "langevin", "nose", "nose_hoover"}
     assert fa.make_thermostat("nose").name == "nose"
     assert fa.make_thermostat("Nose-Hoover").name == "nose_hoover"
     assert fa.make_thermostat("NHC").name == "nose_hoover"
@@ -332,8 +332,8 @@ def test_barostats_relieve_a_compressed_cell(barostat):
     assert result.completed
     assert atoms.get_volume() > initial_volume
     assert abs(late_mean(result.history, "pressure")) < 5e-4
-    # Deforming the cell in front of the integrator costs one extra force call.
-    assert result.evaluations == 2 * 2000 + 1
+    # Symmetric NPT splitting requires only 1 force+stress evaluation per step.
+    assert result.evaluations == 2000 + 1
 
 
 def test_a_target_pressure_is_held():
@@ -383,7 +383,7 @@ def test_barostat_names_and_errors():
     assert not fa.make_barostat("berendsen").samples_isobaric
     with pytest.raises(fa.DynamicsError):
         fa.make_barostat("andersen")
-    assert set(fa.barostat_names()) == {"berendsen", "parrinello_rahman"}
+    assert set(fa.barostat_names()) == {"berendsen", "c_rescale", "parrinello_rahman"}
 
     # A molecule has no box to squeeze.
     molecule = fa.Atoms("Ar2", [[0, 0, 0], [4.0, 0, 0]])

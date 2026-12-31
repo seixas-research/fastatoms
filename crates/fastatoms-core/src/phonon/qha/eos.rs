@@ -70,6 +70,10 @@ impl EosParams {
                     let dv = v - self.v0;
                     return self.e0 + 0.5 * self.b0 * dv * dv / self.v0;
                 }
+                if (bp - 1.0).abs() < 1e-7 {
+                    // Exact L'Hopital limit as B0' -> 1: E0 + B0 * [V0 ln(V0/V) + V - V0]
+                    return self.e0 + self.b0 * (self.v0 * (self.v0 / v).ln() + (v - self.v0));
+                }
                 self.e0
                     + (self.b0 * v / bp) * ((self.v0 / v).powf(bp) / (bp - 1.0) + 1.0)
                     - self.b0 * self.v0 / (bp - 1.0)

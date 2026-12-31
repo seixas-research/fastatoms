@@ -10,6 +10,7 @@ use fastatoms_core::core::neighbor_list::{build_neighbor_list, NeighborListOptio
 use fastatoms_core::error::{FastAtomsError, Result};
 use fastatoms_core::io::extxyz::ExtxyzOptions;
 use fastatoms_core::io::formats::{read, read_frames, write, write_frames};
+use fastatoms_core::io::viz_export::write_structure_vtu;
 use fastatoms_core::io::parameters::{
     CalculatorParameters, SimulationParameters, Task, Value,
 };
@@ -20,7 +21,11 @@ use fastatoms_core::neb::{
     closest_approach, idpp_interpolate, make_autoneb, make_band, wants_autoneb, IDPPOptions, NEB,
 };
 use fastatoms_core::optimize::registry::make_optimizer_from_spec;
-use fastatoms_core::phonon::make_phonons_from_simulation;
+use fastatoms_core::phonon::{
+    build_mode_animation, compute_mode_vectors, make_phonons_from_simulation,
+    read_force_constants, read_force_constants_binary, to_phononwebsite_json, write_axsf,
+    write_mode_extxyz, write_molden, write_vsim_ascii, Phonons,
+};
 
 pub fn cli_version() -> &'static str {
     fastatoms_core::version()
@@ -357,6 +362,135 @@ pub fn cmd_interpolate(
     Ok(())
 }
 
+/// Export a structure (including atomic numbers, magnetic moments, and optional
+/// per-atom vector arrays) to a visualization format (`.vtu` for ParaView).
+pub fn cmd_viz_structure(input: &str, output: &str, frame: isize) -> Result<()> {
+    let atoms = read(input, frame)?;
+    let out_path = Path::new(output);
+    let ext = out_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "vtu" => {
+            write_structure_vtu(out_path, &atoms, &[])?;
+            println!(
+                "exported structure ({} atoms) to ParaView VTU: {}",
+                atoms.size(),
+                output
+            );
+            Ok(())
+        }
+        _ => {
+            write(output, &atoms, ExtxyzOptions::default())?;
+            println!("exported structure ({} atoms) to {}", atoms.size(), output);
+            Ok(())
+        }
+    }
+}
+
+/// Export phonon vibrational modes from a unit cell + saved FC2 file to
+/// `.axsf` (XCrySDen), `.extxyz` (OVITO), `.molden` (Molden/Jmol), `.ascii`
+/// (V_SIM), `.vtu` (ParaView), or `.json` (Phonon Website).
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_viz_modes(
+    structure: &str,
+    fc2_path: &str,
+    fc_supercell: [usize; 3],
+    qpoint: [f64; 3],
+    band: usize,
+    repeat: [usize; 3],
+    amplitude: f64,
+    frames: usize,
+    output: &str,
+) -> Result<()> {
+    let unit_cell = read(structure, -1)?;
+    let fc_path = Path::new(fc2_path);
+    let fc = if fc_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case("fa_fc2"))
+        .unwrap_or(false)
+    {
+        read_force_constants_binary(fc_path)?
+    } else {
+        read_force_constants(fc_path)?
+    };
+
+    let params = Value::Map(vec![(
+        "supercell".to_string(),
+        Value::List(vec![
+            Value::Int(fc_supercell[0] as i64),
+            Value::Int(fc_supercell[1] as i64),
+            Value::Int(fc_supercell[2] as i64),
+        ]),
+    )]);
+    let mut ph = Phonons::new(unit_cell, params)?;
+    ph.set_force_constants(fc)?;
+
+    let q = fastatoms_core::core::vec3::Vec3::new(qpoint[0], qpoint[1], qpoint[2]);
+    let out_path = Path::new(output);
+    let ext = out_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    match ext.as_str() {
+        "axsf" => {
+            let anim = build_mode_animation(&ph, q, band, repeat, amplitude, frames)?;
+            write_axsf(out_path, &anim)?;
+            println!(
+                "exported mode {} ({:.3} THz, {} frames) to XCrySDen AXSF: {}",
+                band, anim.vectors.frequency_thz, frames, output
+            );
+        }
+        "extxyz" | "xyz" => {
+            let anim = build_mode_animation(&ph, q, band, repeat, amplitude, frames)?;
+            write_mode_extxyz(out_path, &anim)?;
+            println!(
+                "exported mode {} ({:.3} THz, {} frames) to OVITO extxyz: {}",
+                band, anim.vectors.frequency_thz, frames, output
+            );
+        }
+        "molden" => {
+            write_molden(out_path, &ph, q)?;
+            println!("exported modes at q={:?} to Molden: {}", qpoint, output);
+        }
+        "ascii" => {
+            write_vsim_ascii(out_path, &ph, q)?;
+            println!("exported modes at q={:?} to V_SIM ASCII: {}", qpoint, output);
+        }
+        "vtu" => {
+            let mv = compute_mode_vectors(&ph, q, band, repeat, amplitude)?;
+            let frame = mv.frame_at_phase(0.0)?;
+            write_structure_vtu(out_path, &frame, &[("mode_vec", &mv.re_vectors)])?;
+            println!(
+                "exported mode {} ({:.3} THz) to ParaView VTU: {}",
+                band, mv.frequency_thz, output
+            );
+        }
+        "json" => {
+            let payload = to_phononwebsite_json(&ph, &[q], None, structure)?;
+            std::fs::write(out_path, payload).map_err(|e| {
+                FastAtomsError::runtime(format!("cannot write '{}': {}", output, e))
+            })?;
+            println!(
+                "exported modes at q={:?} to Phonon-Website JSON: {}",
+                qpoint, output
+            );
+        }
+        other => {
+            return Err(FastAtomsError::input(format!(
+                "viz modes: unsupported output extension '.{}' (use .axsf, .extxyz, .molden, .ascii, .vtu, or .json)",
+                other
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[allow(dead_code)]
 fn _keep_value_import(_: Value) {}
 
@@ -508,6 +642,121 @@ stages:
             "expected relaxed Ar2 bond ~3.82 Å, got {} Å",
             dist
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_viz_structure_and_modes_export_correctly() {
+        use fastatoms_core::core::cell::Cell;
+        use fastatoms_core::phonon::write_force_constants_binary;
+
+        let dir = temp_dir("viz");
+        let uc_path = dir.join("ar.extxyz");
+        let vtu_path = dir.join("ar.vtu");
+        let fc2_path = dir.join("ar.fa_fc2");
+        let axsf_path = dir.join("mode.axsf");
+        let molden_path = dir.join("modes.molden");
+        let mode_vtu_path = dir.join("mode.vtu");
+        let json_path = dir.join("modes.json");
+
+        let mut ar = Atoms::from_symbols(
+            &["Ar".to_string()],
+            vec![0.0, 0.0, 0.0],
+            Cell::cubic(5.26),
+        )
+        .unwrap();
+        ar.set_pbc([true, true, true]);
+        ar.set_magmoms(fastatoms_core::core::atoms::MagneticMoments::Collinear(vec![1.5])).unwrap();
+        write(uc_path.to_str().unwrap(), &ar, ExtxyzOptions::default()).unwrap();
+
+        // Structure VTU export preserves magmoms.
+        cmd_viz_structure(uc_path.to_str().unwrap(), vtu_path.to_str().unwrap(), -1).unwrap();
+        let vtu_text = fs::read_to_string(&vtu_path).unwrap();
+        assert!(vtu_text.contains("<VTKFile type=\"UnstructuredGrid\""));
+        assert!(vtu_text.contains("Name=\"magmoms\""));
+
+        // Compute harmonic FC2 with LennardJones and save binary .fa_fc2.
+        let params = Value::Map(vec![(
+            "supercell".to_string(),
+            Value::List(vec![Value::Int(2), Value::Int(2), Value::Int(2)]),
+        )]);
+        let mut ph = Phonons::new(ar, params).unwrap();
+        let calc_spec = CalculatorParameters {
+            name: "lennard_jones".to_string(),
+            parameters: Value::Map(vec![
+                ("epsilon".to_string(), Value::Float(0.0103)),
+                ("sigma".to_string(), Value::Float(3.40)),
+                ("cutoff".to_string(), Value::Float(6.0)),
+            ]),
+            ..Default::default()
+        };
+        let calc = make_calculator_from_spec(&calc_spec).unwrap();
+        ph.run(Some(calc)).unwrap();
+        write_force_constants_binary(&fc2_path, ph.force_constants().unwrap()).unwrap();
+
+        // Export modes via CLI to AXSF, Molden, VTU, and JSON.
+        cmd_viz_modes(
+            uc_path.to_str().unwrap(),
+            fc2_path.to_str().unwrap(),
+            [2, 2, 2],
+            [0.5, 0.0, 0.0],
+            0,
+            [2, 1, 1],
+            0.25,
+            8,
+            axsf_path.to_str().unwrap(),
+        )
+        .unwrap();
+        assert!(fs::read_to_string(&axsf_path).unwrap().contains("ANIMSTEPS 8"));
+
+        cmd_viz_modes(
+            uc_path.to_str().unwrap(),
+            fc2_path.to_str().unwrap(),
+            [2, 2, 2],
+            [0.0, 0.0, 0.0],
+            0,
+            [1, 1, 1],
+            0.25,
+            8,
+            molden_path.to_str().unwrap(),
+        )
+        .unwrap();
+        assert!(fs::read_to_string(&molden_path)
+            .unwrap()
+            .contains("[Molden Format]"));
+
+        cmd_viz_modes(
+            uc_path.to_str().unwrap(),
+            fc2_path.to_str().unwrap(),
+            [2, 2, 2],
+            [0.5, 0.0, 0.0],
+            0,
+            [2, 1, 1],
+            0.25,
+            8,
+            mode_vtu_path.to_str().unwrap(),
+        )
+        .unwrap();
+        assert!(fs::read_to_string(&mode_vtu_path)
+            .unwrap()
+            .contains("Name=\"mode_vec\""));
+
+        cmd_viz_modes(
+            uc_path.to_str().unwrap(),
+            fc2_path.to_str().unwrap(),
+            [2, 2, 2],
+            [0.5, 0.0, 0.0],
+            0,
+            [1, 1, 1],
+            0.25,
+            8,
+            json_path.to_str().unwrap(),
+        )
+        .unwrap();
+        assert!(fs::read_to_string(&json_path)
+            .unwrap()
+            .contains("\"eigenvalues\""));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

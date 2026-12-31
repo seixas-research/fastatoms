@@ -798,6 +798,32 @@ fn reference_state<'py>(py: Python<'py>, symbol: &str) -> PyResult<Bound<'py, Py
     Ok(out)
 }
 
+#[pyfunction]
+#[pyo3(signature = (space_group, species_counts, seed=42, volume=None, min_distance_factor=0.75, max_attempts=200))]
+fn random_crystal(
+    space_group: i32,
+    species_counts: Vec<(String, usize)>,
+    seed: u64,
+    volume: Option<f64>,
+    min_distance_factor: f64,
+    max_attempts: usize,
+) -> PyResult<PyAtoms> {
+    let refs: Vec<(&str, usize)> = species_counts
+        .iter()
+        .map(|(s, c)| (s.as_str(), *c))
+        .collect();
+    let opts = fastatoms_core::build::random_crystal::RandomCrystalOptions {
+        seed,
+        volume_a3: volume,
+        min_distance_factor,
+        max_attempts,
+        ..Default::default()
+    };
+    let atoms = fastatoms_core::build::random_crystal::random_crystal(space_group, &refs, &opts)
+        .map_err(to_py_err)?;
+    Ok(PyAtoms::from_core(atoms))
+}
+
 pub fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let sub = PyModule::new(py, "build")?;
     sub.add_class::<PyLattice>()?;
@@ -855,6 +881,7 @@ pub fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
     sub.add_function(wrap_pyfunction!(decahedron, &sub)?)?;
     sub.add_function(wrap_pyfunction!(wulff, &sub)?)?;
     sub.add_function(wrap_pyfunction!(equivalent_directions, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(random_crystal, &sub)?)?;
 
     parent.add_submodule(&sub)?;
     let sys = py.import("sys")?;

@@ -189,6 +189,9 @@ pub fn make_supercell(unit_cell: &Atoms, transformation: &Mat3) -> Result<Superc
         let tags: Vec<i32> = unit_cell_index.iter().map(|&idx| unit_tags[idx]).collect();
         atoms.set_tags(&tags)?;
     }
+    if unit_cell.has_magmoms() {
+        atoms.set_magmoms(unit_cell.magmoms().subset(&unit_cell_index))?;
+    }
     for name in unit_cell.array_names() {
         let src = unit_cell.array(&name)?;
         let ncols = src.ncols;

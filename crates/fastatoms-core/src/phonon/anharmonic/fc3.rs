@@ -293,7 +293,8 @@ pub fn build_fc3_from_calculator(
                 }
             }
             for alpha in 0..3 {
-                for beta in 0..3 {
+                let beta_start = if a == j { alpha } else { 0 };
+                for beta in beta_start..3 {
                     let disp = crate::phonon::anharmonic::displacements::Fc3Displacement {
                         atom1: a,
                         atom2: j,
@@ -315,11 +316,138 @@ pub fn build_fc3_from_calculator(
                             .or_insert([[[0.0; 3]; 3]; 3]);
                         for gamma in 0..3 {
                             let idx = 3 * k + gamma;
-                            entry[alpha][beta][gamma] =
+                            let val =
                                 (f_pp[idx] - f_pm[idx] - f_mp[idx] + f_mm[idx]) * inv_4d2;
+                            entry[alpha][beta][gamma] = val;
+                            if a == j && alpha != beta {
+                                entry[beta][alpha][gamma] = val;
+                            }
                         }
                     }
                 }
+            }
+        }
+    }
+
+    let blocks: Vec<Fc3Block> = map
+        .into_iter()
+        .map(|((a, j, k), tensor)| Fc3Block { a, j, k, tensor })
+        .collect();
+    let mut fc3 = SparseFC3::from_blocks(np, ns, cutoff, blocks);
+    fc3.symmetrize_permutations();
+    fc3.apply_acoustic_sum_rule();
+    Ok(fc3)
+}
+
+/// Symmetry-reduced [`SparseFC3`] builder: evaluates 4-point central finite
+/// differences ONLY on symmetry-irreducible `(a, j)` pairs under the
+/// supercell's space group and rotates the resulting 3rd-order tensor blocks
+/// `Φ_{α'β'γ'}(g(a), g(j), g(k)) = Σ R_{αα'} R_{ββ'} R_{γγ'} Φ_{αβγ}(a, j, k)`
+/// across every orbit member.
+pub fn build_fc3_from_calculator_symmetric(
+    supercell: &SupercellMap,
+    calc: &mut dyn Calculator,
+    distance: f64,
+    cutoff: f64,
+    tolerance: f64,
+) -> Result<SparseFC3> {
+    if !(distance > 0.0) || !(cutoff > 0.0) {
+        return Err(FastAtomsError::phonon(
+            "fc3: distance and cutoff must be positive",
+        ));
+    }
+    let (dataset, pairs) = crate::phonon::anharmonic::displacements::irreducible_fc3_pairs(
+        supercell,
+        Some(cutoff),
+        tolerance,
+    )?;
+    let np = supercell.unit_cell_size;
+    let ns = supercell.size();
+    let inv_4d2 = -1.0 / (4.0 * distance * distance);
+    let axes = [
+        Vec3::new(distance, 0.0, 0.0),
+        Vec3::new(0.0, distance, 0.0),
+        Vec3::new(0.0, 0.0, distance),
+    ];
+
+    let mut map: BTreeMap<(u32, u32, u32), [[[f64; 3]; 3]; 3]> = BTreeMap::new();
+    for pair in &pairs {
+        let a = pair.atom1;
+        let j = pair.atom2;
+        let mut k_candidates = Vec::new();
+        for k in 0..ns {
+            if supercell.atoms.distance(a, k, true)? <= cutoff
+                || supercell.atoms.distance(j, k, true)? <= cutoff
+            {
+                k_candidates.push(k);
+            }
+        }
+        let mut rep_blocks: Vec<(usize, [[[f64; 3]; 3]; 3])> =
+            k_candidates.iter().map(|&k| (k, [[[0.0; 3]; 3]; 3])).collect();
+
+        for alpha in 0..3 {
+            let beta_start = if a == j { alpha } else { 0 };
+            for beta in beta_start..3 {
+                let disp = crate::phonon::anharmonic::displacements::Fc3Displacement {
+                    atom1: a,
+                    atom2: j,
+                    d1: axes[alpha],
+                    d2: axes[beta],
+                };
+                let mut m_pp = displaced_supercell(&supercell.atoms, &disp, 1.0, 1.0);
+                let mut m_pm = displaced_supercell(&supercell.atoms, &disp, 1.0, -1.0);
+                let mut m_mp = displaced_supercell(&supercell.atoms, &disp, -1.0, 1.0);
+                let mut m_mm = displaced_supercell(&supercell.atoms, &disp, -1.0, -1.0);
+                let f_pp = calc.get_forces(&mut m_pp)?;
+                let f_pm = calc.get_forces(&mut m_pm)?;
+                let f_mp = calc.get_forces(&mut m_mp)?;
+                let f_mm = calc.get_forces(&mut m_mm)?;
+
+                for (k, tensor) in &mut rep_blocks {
+                    for gamma in 0..3 {
+                        let idx = 3 * (*k) + gamma;
+                        let val = (f_pp[idx] - f_pm[idx] - f_mp[idx] + f_mm[idx]) * inv_4d2;
+                        tensor[alpha][beta][gamma] = val;
+                        if a == j && alpha != beta {
+                            tensor[beta][alpha][gamma] = val;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Rotate representative blocks to every orbit member (a', j', k') = (g(a), g(j), g(k)).
+        // Row-vector convention: u_{g(i)} = u_i R_g => Φ'_{a'b'c'} = Σ R_{aa'} R_{bb'} R_{cc'} Φ_{abc}.
+        for &(a2, j2, op_idx) in &pair.orbit {
+            let r = dataset.operations[op_idx].cartesian_rotation;
+            let amap = &dataset.operations[op_idx].atom_map;
+            for &(k, ref src) in &rep_blocks {
+                let k2 = amap[k];
+                let mut dst = [[[0.0; 3]; 3]; 3];
+                for x2 in 0..3 {
+                    for y2 in 0..3 {
+                        for z2 in 0..3 {
+                            let mut s = 0.0;
+                            for x in 0..3 {
+                                let rx = r[(x, x2)];
+                                if rx == 0.0 {
+                                    continue;
+                                }
+                                for y in 0..3 {
+                                    let rxy = rx * r[(y, y2)];
+                                    if rxy == 0.0 {
+                                        continue;
+                                    }
+                                    for z in 0..3 {
+                                        s += rxy * r[(z, z2)] * src[x][y][z];
+                                    }
+                                }
+                            }
+                            dst[x2][y2][z2] = s;
+                        }
+                    }
+                }
+                map.insert((a2 as u32, j2 as u32, k2 as u32), dst);
             }
         }
     }
@@ -378,5 +506,34 @@ mod tests {
         let back = SparseFC3::read_binary(&path).unwrap();
         let _ = fs::remove_file(&path);
         assert_eq!(back, fc3);
+    }
+
+    #[test]
+    fn symmetric_fc3_matches_full_fc3_with_fewer_pairs() {
+        use crate::calculators::LennardJonesCalculator;
+        use crate::phonon::anharmonic::displacements::generate_fc3_pair_displacements_symmetric;
+        let ar = crate::build::bulk(&["Ar"], crate::build::Lattice::FCC, 5.26, 0.0, false).unwrap();
+        let sc = make_supercell_diagonal(&ar, 2, 2, 2).unwrap();
+        let full_d = generate_fc3_pair_displacements(&sc, 0.01, Some(4.0)).unwrap();
+        let sym_d = generate_fc3_pair_displacements_symmetric(&sc, 0.01, Some(4.0), 1e-4).unwrap();
+        assert!(sym_d.len() < full_d.len(), "expected symmetry reduction: {} vs {}", sym_d.len(), full_d.len());
+
+        let mut lj1 = LennardJonesCalculator::default();
+        let mut lj2 = LennardJonesCalculator::default();
+        let fc3_full = build_fc3_from_calculator(&sc, &mut lj1, 0.01, 4.0).unwrap();
+        let fc3_sym = build_fc3_from_calculator_symmetric(&sc, &mut lj2, 0.01, 4.0, 1e-4).unwrap();
+        assert_eq!(fc3_full.len(), fc3_sym.len());
+        let mut max_diff = 0.0_f64;
+        for b in &fc3_full.blocks {
+            let t2 = fc3_sym.get(b.a as usize, b.j as usize, b.k as usize).unwrap();
+            for x in 0..3 {
+                for y in 0..3 {
+                    for z in 0..3 {
+                        max_diff = max_diff.max((b.tensor[x][y][z] - t2[x][y][z]).abs());
+                    }
+                }
+            }
+        }
+        assert!(max_diff < 1e-8, "symmetric FC3 differed from full FC3 by {}", max_diff);
     }
 }

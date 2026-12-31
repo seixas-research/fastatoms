@@ -8,6 +8,7 @@ pub mod siesta;
 pub mod vasp;
 
 pub mod results {
+    use crate::core::atoms::MagneticMoments;
     use crate::core::vec3::Mat3;
     use crate::error::{FastAtomsError, Result};
     use crate::io::parameters::Value;
@@ -61,6 +62,7 @@ pub mod results {
         pub stress: Option<[f64; 6]>,
         pub charges: Vec<f64>,
         pub magmom: Option<f64>,
+        pub magmoms: MagneticMoments,
         pub extra: Value,
     }
 
@@ -72,6 +74,7 @@ pub mod results {
             self.stress = None;
             self.charges.clear();
             self.magmom = None;
+            self.magmoms = MagneticMoments::None;
             self.extra = Value::Null;
         }
 
@@ -82,7 +85,7 @@ pub mod results {
                 Property::Forces => !self.forces.is_empty(),
                 Property::Stress => self.stress.is_some(),
                 Property::Charges => !self.charges.is_empty(),
-                Property::Magmom => self.magmom.is_some(),
+                Property::Magmom => self.magmom.is_some() || !self.magmoms.is_none(),
             }
         }
     }

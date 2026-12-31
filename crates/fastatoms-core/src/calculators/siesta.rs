@@ -161,6 +161,38 @@ impl SiestaCalculator {
         }
         out.push_str("%endblock ChemicalSpeciesLabel\n\n");
 
+        if atoms.has_magmoms() {
+            match atoms.magmoms() {
+                crate::core::atoms::MagneticMoments::Collinear(m) => {
+                    out.push_str("Spin            polarized\n");
+                    out.push_str("%block DM.InitSpin\n");
+                    for (i, &val) in m.iter().enumerate() {
+                        if val.abs() > 1e-8 {
+                            out.push_str(&format!("   {}  {:+.6}\n", i + 1, val));
+                        }
+                    }
+                    out.push_str("%endblock DM.InitSpin\n\n");
+                }
+                crate::core::atoms::MagneticMoments::NonCollinear(vecs) => {
+                    out.push_str("Spin            non-collinear\n");
+                    out.push_str("%block DM.InitSpin\n");
+                    for (i, &v) in vecs.iter().enumerate() {
+                        let mag = v.norm();
+                        if mag > 1e-8 {
+                            let theta = (v.z / mag).clamp(-1.0, 1.0).acos().to_degrees();
+                            let phi = v.y.atan2(v.x).to_degrees();
+                            out.push_str(&format!(
+                                "   {}  {:.6}  {:.4}  {:.4}\n",
+                                i + 1, mag, theta, phi
+                            ));
+                        }
+                    }
+                    out.push_str("%endblock DM.InitSpin\n\n");
+                }
+                crate::core::atoms::MagneticMoments::None => {}
+            }
+        }
+
         out.push_str("LatticeConstant 1.0 Ang\n%block LatticeVectors\n");
         for row in 0..3 {
             let v = atoms.cell().matrix().row(row);

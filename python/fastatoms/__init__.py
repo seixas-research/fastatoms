@@ -153,6 +153,7 @@ from ._core import analysis
 from ._core import build
 from ._core import electronic
 from ._core import symmetry
+from . import viz
 from ._core import (
     MAX_ATOMIC_NUMBER,
     Atom,
@@ -185,6 +186,8 @@ from ._core import (
     BerendsenBarostat,
     BerendsenThermostat,
     BiasCalculator,
+    CRescale,
+    CSVR,
     CollectiveVariable,
     ConjugateGradient,
     ConstraintReport,
@@ -254,6 +257,7 @@ from ._core import (
     SimulationParameters,
     SinglePointCalculator,
     SlurmConfig,
+    SpinHamiltonian,
     SteepestDescent,
     StopReason,
     SupercellMap,
@@ -325,9 +329,13 @@ from ._core import (
     registered_calculators,
     registered_optimizers,
     rescale_to_temperature,
+    run_coupled_spin_lattice_dynamics,
+    run_dimer,
     run_md,
+    run_ssneb,
     simulation_from_dict,
     site_symmetry,
+    spme_evaluate,
     torch_available,
     torch_version,
     water_box,
@@ -347,6 +355,9 @@ from ._core import (
     voigt_to_matrix,
     wham_1d,
     write,
+    write_bxsf,
+    write_cube,
+    write_vtu,
 )
 
 __all__ = [
@@ -355,6 +366,14 @@ __all__ = [
     "build",
     "electronic",
     "symmetry",
+    "viz",
+    "write_bxsf",
+    "write_cube",
+    "write_vtu",
+    "spme_evaluate",
+    "run_dimer",
+    "run_ssneb",
+    "run_coupled_spin_lattice_dynamics",
     "BFGS",
     "BasinHopping",
     "BasinHoppingResult",
@@ -367,6 +386,8 @@ __all__ = [
     "Barostat",
     "BerendsenBarostat",
     "BerendsenThermostat",
+    "CRescale",
+    "CSVR",
     "BiasCalculator",
     "CollectiveVariable",
     "ExtxyzReader",
@@ -463,6 +484,7 @@ __all__ = [
     "SIESTA",
     "SimulationParameters",
     "SinglePointCalculator",
+    "SpinHamiltonian",
     "SteepestDescent",
     "StopReason",
     "SupercellMap",
@@ -575,9 +597,12 @@ def to_ase(atoms: Atoms) -> Any:
         converted.set_initial_charges(atoms.get_charges())
     if atoms.get_tags().any():
         converted.set_tags(atoms.get_tags())
+    if atoms.has_magmoms:
+        converted.set_initial_magnetic_moments(atoms.get_initial_magnetic_moments())
     for name in atoms.array_names():
         if name == "initial_magmoms":
-            converted.set_initial_magnetic_moments(atoms.get_array(name))
+            if not atoms.has_magmoms:
+                converted.set_initial_magnetic_moments(atoms.get_array(name))
         else:
             converted.set_array(name, atoms.get_array(name))
     info = atoms.info.to_dict() if hasattr(atoms.info, "to_dict") else dict(atoms.info)
@@ -619,7 +644,7 @@ def from_ase(atoms: Any) -> Atoms:
     if magmoms is not None and magmoms.any():
         import numpy as np
 
-        converted.set_array("initial_magmoms", np.asarray(magmoms, dtype=float))
+        converted.set_magmoms(np.asarray(magmoms, dtype=float))
     for name, array in getattr(atoms, "arrays", {}).items():
         if name in _ASE_RESERVED_ARRAYS:
             continue

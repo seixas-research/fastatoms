@@ -238,6 +238,57 @@ impl VaspCalculator {
         Ok(out)
     }
 
+    /// Generate INCAR including automatic `ISPIN`/`MAGMOM`/`LNONCOLLINEAR` tags
+    /// derived from `atoms.magmoms()` (reordered into `POSCAR` species order)
+    /// when not explicitly overridden in calculator parameters.
+    pub fn incar_string_for_atoms(
+        &self,
+        atoms: &Atoms,
+        layout: &VaspSpeciesLayout,
+        properties: &[Property],
+    ) -> Result<String> {
+        let mut text = self.incar_string(properties)?;
+        if !atoms.has_magmoms() {
+            return Ok(text);
+        }
+        let upper = text.to_ascii_uppercase();
+        let has_tag = |k: &str| {
+            upper
+                .lines()
+                .any(|l| l.trim_start().starts_with(k) && l.contains('='))
+        };
+        match atoms.magmoms() {
+            crate::core::atoms::MagneticMoments::Collinear(m) => {
+                if !has_tag("ISPIN") {
+                    text.push_str("ISPIN = 2\n");
+                }
+                if !has_tag("MAGMOM") {
+                    let vals: Vec<String> = layout
+                        .order
+                        .iter()
+                        .map(|&idx| format!("{:.4}", m[idx]))
+                        .collect();
+                    text.push_str(&format!("MAGMOM = {}\n", vals.join(" ")));
+                }
+            }
+            crate::core::atoms::MagneticMoments::NonCollinear(vecs) => {
+                if !has_tag("LNONCOLLINEAR") {
+                    text.push_str("LNONCOLLINEAR = .TRUE.\n");
+                }
+                if !has_tag("MAGMOM") {
+                    let mut vals = Vec::with_capacity(3 * layout.order.len());
+                    for &idx in &layout.order {
+                        let v = vecs[idx];
+                        vals.push(format!("{:.4} {:.4} {:.4}", v.x, v.y, v.z));
+                    }
+                    text.push_str(&format!("MAGMOM = {}\n", vals.join(" ")));
+                }
+            }
+            crate::core::atoms::MagneticMoments::None => {}
+        }
+        Ok(text)
+    }
+
     pub fn kpoints_string(&self) -> Result<String> {
         for (key, _) in self.parameters().as_map()? {
             if uppercase(key) == "KSPACING" {
@@ -474,6 +525,53 @@ impl VaspCalculator {
                         Value::Float(values[values.len() - 2]),
                     )?;
                 }
+            }
+        }
+        // Parse final per-atom magnetic moments from `magnetization (x)`, `(y)`, `(z)` tables.
+        let parse_mag_table = |header: &str| -> Option<Vec<f64>> {
+            let idx = find_last_line(&lines, header)?;
+            let mut row = idx + 1;
+            while row < lines.len() && !lines[row].contains("---") {
+                row += 1;
+            }
+            if row >= lines.len() {
+                return None;
+            }
+            row += 1;
+            let mut vals = Vec::new();
+            while row < lines.len() {
+                let l = lines[row].trim();
+                if l.is_empty() || l.starts_with("---") || l.starts_with("tot") {
+                    break;
+                }
+                let nums = scan_numbers(l);
+                if nums.len() < 2 {
+                    break;
+                }
+                vals.push(*nums.last().unwrap());
+                row += 1;
+            }
+            if vals.is_empty() {
+                None
+            } else {
+                Some(vals)
+            }
+        };
+        if let Some(mx) = parse_mag_table("magnetization (x)") {
+            if let (Some(my), Some(mz)) = (
+                parse_mag_table("magnetization (y)"),
+                parse_mag_table("magnetization (z)"),
+            ) {
+                if my.len() == mx.len() && mz.len() == mx.len() {
+                    let vecs: Vec<crate::core::vec3::Vec3> = (0..mx.len())
+                        .map(|i| crate::core::vec3::Vec3::new(mx[i], my[i], mz[i]))
+                        .collect();
+                    results.magmoms = crate::core::atoms::MagneticMoments::NonCollinear(vecs);
+                } else {
+                    results.magmoms = crate::core::atoms::MagneticMoments::Collinear(mx);
+                }
+            } else {
+                results.magmoms = crate::core::atoms::MagneticMoments::Collinear(mx);
             }
         }
         extra.insert(
@@ -830,7 +928,10 @@ impl FileIOBackend for VaspCalculator {
         self.order = layout.order.clone();
 
         write_text_file(&directory.join("POSCAR"), &self.poscar_string(atoms, &layout)?)?;
-        write_text_file(&directory.join("INCAR"), &self.incar_string(properties)?)?;
+        write_text_file(
+            &directory.join("INCAR"),
+            &self.incar_string_for_atoms(atoms, &layout, properties)?,
+        )?;
 
         let kpoints = self.kpoints_string()?;
         if kpoints.is_empty() {

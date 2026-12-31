@@ -141,7 +141,7 @@ def test_a_held_atom_never_moves_and_keeps_the_band_from_drifting():
     drifting = fa.NEB(initial, final, images=6, k=0.5)
     drifting.image(2).positions[0] += [0.6, 0, 0]        # unequal spacing
     drifting.run("fire", fmax=0.01, max_steps=4000)
-    wandered = max(abs(drifting.image(k).positions[0][0]) for k in range(len(drifting)))
+    wandered = max(float(np.abs(drifting.image(k).positions[:, 0]).max()) for k in range(len(drifting)))
 
     held = fa.NEB(initial, final, images=6, k=0.5, fix=[1])
     held.image(2).positions[0] += [0.6, 0, 0]
@@ -150,10 +150,15 @@ def test_a_held_atom_never_moves_and_keeps_the_band_from_drifting():
     # The held atom is exactly where it started, in every image.
     for index in range(len(held)):
         assert held.image(index).positions[1] == pytest.approx(wall)
+    # Without fix=[1], the spectator wall atom drifts in the interior images.
+    wall_drift = max(
+        float(np.linalg.norm(drifting.image(k).positions[1] - wall))
+        for k in range(1, len(drifting) - 1)
+    )
+    assert wall_drift > 1e-3
     # And the band stayed inside the region the endpoints span.
-    stayed = max(abs(held.image(k).positions[0][0]) for k in range(len(held)))
+    stayed = max(float(np.abs(held.image(k).positions[:, 0]).max()) for k in range(len(held)))
     assert stayed <= 5.0 + 1e-6
-    assert wandered > stayed
 
 
 def test_a_nonexistent_fixed_atom_is_rejected():

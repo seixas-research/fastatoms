@@ -2,7 +2,8 @@ use std::process;
 
 use clap::{Parser, Subcommand};
 use fastatoms_cli::{
-    cmd_convert, cmd_info, cmd_interpolate, cmd_run, cmd_slurm, cmd_validate,
+    cmd_convert, cmd_info, cmd_interpolate, cmd_run, cmd_slurm, cmd_validate, cmd_viz_modes,
+    cmd_viz_structure,
 };
 
 #[derive(Parser)]
@@ -103,6 +104,54 @@ enum Commands {
         #[arg(long, default_value_t = 200)]
         idpp_steps: i32,
     },
+    /// Export structures and vibrational modes for visualization (ParaView, XCrySDen, OVITO, Molden, V_SIM, Phonon Website).
+    Viz {
+        #[command(subcommand)]
+        action: VizCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum VizCommands {
+    /// Export a structure (including magnetic moments) to ParaView .vtu or extxyz.
+    Structure {
+        /// Input structure or trajectory file.
+        input: String,
+        /// Output visualization file (.vtu or .extxyz).
+        #[arg(short, long)]
+        output: String,
+        /// Frame index (negative counts from the end).
+        #[arg(long, default_value_t = -1)]
+        frame: isize,
+    },
+    /// Export phonon vibrational modes from a unit cell + FC2 file (.axsf, .extxyz, .molden, .ascii, .vtu, .json).
+    Modes {
+        /// Primitive / unit-cell structure file.
+        structure: String,
+        /// Saved force-constants file (.fa_fc2 binary or Phonopy FORCE_CONSTANTS text).
+        fc2: String,
+        /// Output file path (format inferred from extension).
+        #[arg(short, long)]
+        output: String,
+        /// Supercell dimensions used when computing the FC2 file (3 integers).
+        #[arg(long, num_args = 3, default_values_t = [2usize, 2, 2])]
+        fc_supercell: Vec<usize>,
+        /// Fractional q-point coordinates (3 floats).
+        #[arg(long, num_args = 3, allow_hyphen_values = true, default_values_t = [0.0f64, 0.0, 0.0])]
+        qpoint: Vec<f64>,
+        /// Mode / band index (0-based).
+        #[arg(long, default_value_t = 0)]
+        band: usize,
+        /// Supercell repetition for animation export (3 integers).
+        #[arg(long, num_args = 3, default_values_t = [2usize, 2, 2])]
+        repeat: Vec<usize>,
+        /// Maximum atomic displacement amplitude in Å.
+        #[arg(long, default_value_t = 0.25)]
+        amplitude: f64,
+        /// Number of phase frames for animated exports (.axsf, .extxyz).
+        #[arg(long, default_value_t = 20)]
+        frames: usize,
+    },
 }
 
 fn main() {
@@ -157,6 +206,34 @@ fn main() {
             idpp_fmax,
             idpp_steps,
         ),
+        Commands::Viz { action } => match action {
+            VizCommands::Structure {
+                input,
+                output,
+                frame,
+            } => cmd_viz_structure(&input, &output, frame),
+            VizCommands::Modes {
+                structure,
+                fc2,
+                output,
+                fc_supercell,
+                qpoint,
+                band,
+                repeat,
+                amplitude,
+                frames,
+            } => cmd_viz_modes(
+                &structure,
+                &fc2,
+                [fc_supercell[0], fc_supercell[1], fc_supercell[2]],
+                [qpoint[0], qpoint[1], qpoint[2]],
+                band,
+                [repeat[0], repeat[1], repeat[2]],
+                amplitude,
+                frames,
+                &output,
+            ),
+        },
     };
     if let Err(err) = result {
         eprintln!("error: {}", err.message());

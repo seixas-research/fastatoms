@@ -303,6 +303,7 @@ impl Optimizer for BFGS {
 
     fn begin(&mut self, ndof: usize) -> Result<()> {
         self.ndof = ndof;
+        self.skipped = 0;
         self.restart()
     }
 
@@ -400,6 +401,141 @@ impl LBFGS {
     }
 }
 
+/// Packwood et al. (JCP 144, 164109 (2016)) exponential preconditioner:
+/// constructs the symmetric positive-definite N×N bond-graph Laplacian
+/// `L_ij = -mu * exp(-A * (r_ij / r_nn - 1))`, `L_ii = c_stab + Σ_{j≠i} |L_ij|`,
+/// and solves `L z = q` per Cartesian component via Conjugate Gradient.
+fn apply_packwood_preconditioner(
+    x: &[f64],
+    q: &[f64],
+    a_param: f64,
+    mu: f64,
+    c_stab: f64,
+    r_cut_factor: f64,
+) -> Vec<f64> {
+    let n3 = q.len();
+    if n3 == 0 || n3 % 3 != 0 || x.len() != n3 {
+        return q.to_vec();
+    }
+    let nat = n3 / 3;
+    if nat <= 1 {
+        return q.iter().map(|&v| v / c_stab.max(1e-6)).collect();
+    }
+
+    // Estimate characteristic nearest-neighbor distance r_nn
+    let mut r_nn = f64::INFINITY;
+    for i in 0..nat {
+        let mut best_i = f64::INFINITY;
+        for j in 0..nat {
+            if i == j {
+                continue;
+            }
+            let dx = x[3 * i] - x[3 * j];
+            let dy = x[3 * i + 1] - x[3 * j + 1];
+            let dz = x[3 * i + 2] - x[3 * j + 2];
+            let d = (dx * dx + dy * dy + dz * dz).sqrt();
+            if d > 1e-6 {
+                best_i = best_i.min(d);
+            }
+        }
+        if best_i.is_finite() {
+            r_nn = r_nn.min(best_i);
+        }
+    }
+    if !r_nn.is_finite() || r_nn < 0.2 {
+        r_nn = 1.5;
+    }
+    let r_cut = r_cut_factor.max(1.5) * r_nn;
+    let r_cut2 = r_cut * r_cut;
+
+    // Build sparse symmetric Laplacian rows
+    let mut diag = vec![c_stab.max(1e-4); nat];
+    let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); nat];
+    for i in 0..nat {
+        for j in (i + 1)..nat {
+            let dx = x[3 * i] - x[3 * j];
+            let dy = x[3 * i + 1] - x[3 * j + 1];
+            let dz = x[3 * i + 2] - x[3 * j + 2];
+            let r2 = dx * dx + dy * dy + dz * dz;
+            if r2 <= r_cut2 && r2 > 1e-12 {
+                let r = r2.sqrt();
+                let w = mu * (-a_param * (r / r_nn - 1.0)).exp();
+                diag[i] += w;
+                diag[j] += w;
+                adj[i].push((j, w));
+                adj[j].push((i, w));
+            }
+        }
+    }
+
+    // Solve (L ⊗ I_3) z = q via Jacobi-preconditioned Conjugate Gradient
+    let apply_l = |v: &[f64], out: &mut [f64]| {
+        for i in 0..nat {
+            let mut sum = diag[i] * v[i];
+            for &(j, w) in &adj[i] {
+                sum -= w * v[j];
+            }
+            out[i] = sum;
+        }
+    };
+
+    let mut result = vec![0.0; n3];
+    let mut rhs = vec![0.0; nat];
+    let mut z = vec![0.0; nat];
+    let mut r = vec![0.0; nat];
+    let mut p = vec![0.0; nat];
+    let mut ap = vec![0.0; nat];
+    let mut y = vec![0.0; nat];
+
+    for comp in 0..3 {
+        let mut rhs_norm2 = 0.0;
+        for i in 0..nat {
+            rhs[i] = q[3 * i + comp];
+            rhs_norm2 += rhs[i] * rhs[i];
+            z[i] = 0.0;
+            r[i] = rhs[i];
+            y[i] = r[i] / diag[i];
+            p[i] = y[i];
+        }
+        if rhs_norm2 < 1e-30 {
+            continue;
+        }
+        let mut rz: f64 = r.iter().zip(y.iter()).map(|(&a, &b)| a * b).sum();
+        let tol2 = 1e-16 * rhs_norm2;
+        for _ in 0..(nat.min(64) + 16) {
+            apply_l(&p, &mut ap);
+            let pap: f64 = p.iter().zip(ap.iter()).map(|(&a, &b)| a * b).sum();
+            if pap <= 1e-30 {
+                break;
+            }
+            let alpha = rz / pap;
+            let mut r_norm2 = 0.0;
+            for i in 0..nat {
+                z[i] += alpha * p[i];
+                r[i] -= alpha * ap[i];
+                r_norm2 += r[i] * r[i];
+            }
+            if r_norm2 <= tol2 {
+                break;
+            }
+            let mut rz_new = 0.0;
+            for i in 0..nat {
+                y[i] = r[i] / diag[i];
+                rz_new += r[i] * y[i];
+            }
+            let beta = rz_new / rz.max(1e-30);
+            for i in 0..nat {
+                p[i] = y[i] + beta * p[i];
+            }
+            rz = rz_new;
+        }
+        for i in 0..nat {
+            result[3 * i + comp] = z[i];
+        }
+    }
+    result
+}
+
 impl Optimizer for LBFGS {
     fn name(&self) -> &str {
         "lbfgs"
@@ -414,6 +550,7 @@ impl Optimizer for LBFGS {
     }
 
     fn begin(&mut self, _ndof: usize) -> Result<()> {
+        self.skipped = 0;
         self.restart()
     }
 
@@ -442,8 +579,22 @@ impl Optimizer for LBFGS {
         Ok(())
     }
 
-    fn direction(&mut self, _x: &[f64], gradient: &[f64]) -> Result<Vec<f64>> {
+    fn direction(&mut self, x: &[f64], gradient: &[f64]) -> Result<Vec<f64>> {
+        let precond = self
+            .parameter("preconditioner")
+            .value_or_str("none")?
+            .to_ascii_lowercase();
+        let use_exp = precond == "exp" || precond == "packwood";
+        let precond_a = self.parameter("precond_a").value_or_f64(3.0)?;
+        let precond_mu = self.parameter("precond_mu").value_or_f64(1.0)?;
+        let precond_c = self.parameter("precond_c_stab").value_or_f64(0.1)?;
+
         if self.history.is_empty() {
+            if use_exp {
+                let p_inv_g =
+                    apply_packwood_preconditioner(x, gradient, precond_a, precond_mu, precond_c, 2.5);
+                return Ok(scaled(-1.0 / self.alpha()?, p_inv_g));
+            }
             return self.steepest_direction(gradient);
         }
         let m = self.history.len();
@@ -457,15 +608,19 @@ impl Optimizer for LBFGS {
             axpy(-a, &c.y, &mut q)?;
         }
 
-        let newest = self.history.back().unwrap();
-        let mut gamma = 1.0 / self.alpha()?;
-        if self.parameter("initial_scaling").value_or_bool(true)? {
-            let yy = dot(&newest.y, &newest.y)?;
-            if yy > 0.0 {
-                gamma = dot(&newest.s, &newest.y)? / yy;
+        if use_exp {
+            q = apply_packwood_preconditioner(x, &q, precond_a, precond_mu, precond_c, 2.5);
+        } else {
+            let newest = self.history.back().unwrap();
+            let mut gamma = 1.0 / self.alpha()?;
+            if self.parameter("initial_scaling").value_or_bool(true)? {
+                let yy = dot(&newest.y, &newest.y)?;
+                if yy > 0.0 {
+                    gamma = dot(&newest.s, &newest.y)? / yy;
+                }
             }
+            scale(gamma, &mut q);
         }
-        scale(gamma, &mut q);
 
         for k in 0..m {
             let c = &self.history[k];
@@ -485,15 +640,17 @@ impl Optimizer for LBFGS {
 }
 
 // ---------------------------------------------------------------------------
-// Fire
+// Fire (FIRE 2.0: Guénolé et al. 2020, Comput. Mater. Sci. 175, 109584)
 // ---------------------------------------------------------------------------
 
 pub struct Fire {
     state: OptimizerState,
     velocity: Vec<f64>,
+    last_step: Vec<f64>,
     dt: f64,
     mixing: f64,
     downhill: i32,
+    first_step: bool,
 }
 
 impl Default for Fire {
@@ -507,9 +664,11 @@ impl Fire {
         Ok(Self {
             state: OptimizerState::new(parameters)?,
             velocity: Vec::new(),
+            last_step: Vec::new(),
             dt: 0.1,
             mixing: 0.1,
             downhill: 0,
+            first_step: true,
         })
     }
 
@@ -542,6 +701,15 @@ impl Fire {
         let value = self.parameter("dt_max").value_or_f64(1.0)?;
         if !(value > 0.0) {
             return Err(self.fail("'dt_max' must be positive"));
+        }
+        Ok(value)
+    }
+
+    fn minimum_timestep(&self) -> Result<f64> {
+        let default_min = 0.02 * self.initial_timestep()?;
+        let value = self.parameter("dt_min").value_or_f64(default_min)?;
+        if !(value > 0.0) {
+            return Err(self.fail("'dt_min' must be positive"));
         }
         Ok(value)
     }
@@ -579,21 +747,30 @@ impl Optimizer for Fire {
 
     fn begin(&mut self, ndof: usize) -> Result<()> {
         self.velocity = vec![0.0; ndof];
+        self.last_step = vec![0.0; ndof];
         self.dt = self.initial_timestep()?;
         self.mixing = self.initial_mixing()?;
         self.downhill = 0;
+        self.first_step = true;
         Ok(())
     }
 
     fn restart(&mut self) -> Result<()> {
         self.velocity.fill(0.0);
+        self.last_step.fill(0.0);
         self.dt = self.initial_timestep()?;
         self.mixing = self.initial_mixing()?;
         self.downhill = 0;
+        self.first_step = true;
         Ok(())
     }
 
-    fn accept(&mut self, _dx: &[f64], _dg: &[f64]) -> Result<()> {
+    fn accept(&mut self, dx: &[f64], _dg: &[f64]) -> Result<()> {
+        if self.last_step.len() != dx.len() {
+            self.last_step = dx.to_vec();
+        } else {
+            self.last_step.copy_from_slice(dx);
+        }
         Ok(())
     }
 
@@ -601,17 +778,25 @@ impl Optimizer for Fire {
         let n = gradient.len();
         if self.velocity.len() != n {
             self.velocity = vec![0.0; n];
+            self.last_step = vec![0.0; n];
+            self.first_step = true;
         }
 
         let dt_max = self.maximum_timestep()?;
+        let dt_min = self.minimum_timestep()?;
         let n_min = self.parameter("n_min").value_or_i64(5)? as i32;
         let f_inc = self.parameter("f_inc").value_or_f64(1.1)?;
         let f_dec = self.parameter("f_dec").value_or_f64(0.5)?;
         let f_alpha = self.parameter("f_alpha").value_or_f64(0.99)?;
+        let rollback = self.parameter("rollback").value_or_bool(true)?;
 
         let force: Vec<f64> = gradient.iter().map(|&g| -g).collect();
         let power = dot(&force, &self.velocity)?;
-        if power > 0.0 {
+
+        if self.first_step {
+            // Do NOT halve dt on step 1 when velocity is initialized to zero.
+            self.first_step = false;
+        } else if power > 0.0 {
             let speed = norm(&self.velocity)?;
             let force_norm = norm(&force)?;
             if force_norm > 0.0 {
@@ -628,14 +813,40 @@ impl Optimizer for Fire {
         } else {
             self.velocity.fill(0.0);
             self.downhill = 0;
-            self.dt *= f_dec;
+            self.dt = (self.dt * f_dec).max(dt_min);
             self.mixing = self.initial_mixing()?;
+            // FIRE 2.0 uphill half-step rollback + fresh downhill Euler step
+            if rollback && !self.last_step.is_empty() {
+                for k in 0..n {
+                    self.velocity[k] = self.dt * force[k];
+                }
+                let mut step: Vec<f64> = (0..n)
+                    .map(|k| -0.5 * self.last_step[k] + self.dt * self.velocity[k])
+                    .collect();
+                // Ensure proposed step remains a descent direction (required by Optimizer::minimize)
+                if dot(&step, gradient)? >= 0.0 {
+                    step = self.velocity.iter().map(|&v| self.dt * v).collect();
+                }
+                return Ok(step);
+            }
         }
 
+        // Semi-implicit Euler (FIRE 2.0): v <- v + dt * F, dx = dt * v
         for k in 0..n {
             self.velocity[k] += self.dt * force[k];
         }
-        Ok(self.velocity.iter().map(|&v| self.dt * v).collect())
+        let mut step: Vec<f64> = self.velocity.iter().map(|&v| self.dt * v).collect();
+        // Synchronize velocity if step exceeds max_step so momentum doesn't overshoot.
+        let max_s = self.max_step()?;
+        let longest = crate::optimize::types_math::vector_math::max_general_norm(&step);
+        if longest > max_s && longest > 0.0 {
+            let factor = max_s / longest;
+            for k in 0..n {
+                step[k] *= factor;
+                self.velocity[k] *= factor;
+            }
+        }
+        Ok(step)
     }
 
     fn as_any(&self) -> Option<&dyn std::any::Any> {

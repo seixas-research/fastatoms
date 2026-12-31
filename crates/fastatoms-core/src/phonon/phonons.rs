@@ -142,7 +142,71 @@ impl Phonons {
         let sc_mat = supercell_matrix_from(&params)?;
         let sym_tol = symmetry_tolerance_from(&params)?;
         let supercell = make_supercell(&unit_cell, &sc_mat)?;
-        let symmetry = find_symmetry(&supercell.atoms, sym_tol)?;
+        let symmetry = if supercell.atoms.has_magmoms() {
+            // Preserve magnetic order: retain only spatial operations that leave
+            // the magnetic configuration invariant (unitary or anti-unitary).
+            let msg = crate::symmetry::magnetic::find_magnetic_symmetry(
+                &supercell.atoms,
+                sym_tol,
+                1e-3,
+                false,
+            )?;
+            let mut ops = Vec::new();
+            for mop in msg.operations {
+                let dup = ops.iter().any(|e: &crate::symmetry::SymmetryOperation| {
+                    e.atom_map == mop.atom_map
+                        && (0..9).all(|k| (e.rotation.m[k] - mop.rotation.m[k]).abs() < 1e-4)
+                        && (e.translation - mop.translation).norm() < 1e-4
+                });
+                if !dup {
+                    ops.push(crate::symmetry::SymmetryOperation {
+                        rotation: mop.rotation,
+                        cartesian_rotation: mop.cartesian_rotation,
+                        translation: mop.translation,
+                        atom_map: mop.atom_map,
+                    });
+                }
+            }
+            let mut point_group: Vec<Mat3> = Vec::new();
+            for op in &ops {
+                if !point_group.iter().any(|k| *k == op.rotation) {
+                    point_group.push(op.rotation);
+                }
+            }
+            let count = supercell.atoms.size();
+            let mut parent: Vec<usize> = (0..count).collect();
+            let root = |p: &mut [usize], mut i: usize| {
+                while p[i] != i {
+                    p[i] = p[p[i]];
+                    i = p[i];
+                }
+                i
+            };
+            for op in &ops {
+                for i in 0..count {
+                    let a = root(&mut parent, i);
+                    let b = root(&mut parent, op.atom_map[i]);
+                    if a != b {
+                        parent[a.max(b)] = a.min(b);
+                    }
+                }
+            }
+            let equivalent_atoms: Vec<usize> = (0..count).map(|i| root(&mut parent, i)).collect();
+            let independent_atoms: Vec<usize> = equivalent_atoms
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &r)| if r == i { Some(i) } else { None })
+                .collect();
+            SymmetryDataset {
+                operations: ops,
+                point_group,
+                equivalent_atoms,
+                independent_atoms,
+                tolerance: sym_tol,
+            }
+        } else {
+            find_symmetry(&supercell.atoms, sym_tol)?
+        };
 
         let mut out = Self {
             unit_cell,
@@ -901,6 +965,37 @@ impl Phonons {
         }
         let _ = self.force_constants()?;
         let tol = self.symmetry_tolerance()?;
+        if self.unit_cell.has_magmoms() {
+            let mibz = crate::symmetry::ibz::generate_magnetic_ibz_mesh(
+                &self.unit_cell,
+                [n1, n2, n3],
+                [0.0, 0.0, 0.0],
+                tol,
+                1e-3,
+                false,
+            )?;
+            let mut frequencies = Vec::with_capacity(mibz.kpoints.len());
+            let mut eigenvectors = if with_eigenvectors {
+                Some(Vec::with_capacity(mibz.kpoints.len()))
+            } else {
+                None
+            };
+            for &q in &mibz.kpoints {
+                let modes = self.modes(&q)?;
+                frequencies.push(modes.frequencies);
+                if let Some(ref mut eigs) = eigenvectors {
+                    eigs.push(modes.eigenvectors);
+                }
+            }
+            return Ok(PhononMesh {
+                mesh: [n1, n2, n3],
+                unit_cell_size: self.unit_cell.size(),
+                qpoints: mibz.kpoints,
+                weights: mibz.weights,
+                frequencies,
+                eigenvectors,
+            });
+        }
         let ops = crate::phonon::symmetry::find_symmetry(&self.unit_cell, tol)
             .map(|ds| ds.operations)
             .unwrap_or_default();

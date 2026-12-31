@@ -2,9 +2,11 @@ pub mod cif;
 pub mod extxyz;
 pub mod formats;
 pub mod lammps;
+pub mod mcif;
 pub mod pdb;
 pub mod schema;
 pub mod vasp;
+pub mod viz_export;
 pub mod xsf;
 
 pub mod parameters {

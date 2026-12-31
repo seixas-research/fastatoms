@@ -357,6 +357,77 @@ impl QuantumEspressoCalculator {
             Value::Int(species.len() as i64),
         );
 
+        // Automatically emit spin/magnetic settings from atoms.magmoms() when present.
+        if atoms.has_magmoms() {
+            match atoms.magmoms() {
+                crate::core::atoms::MagneticMoments::Collinear(m) => {
+                    set_key(&mut namelists, "system", "nspin".to_string(), Value::Int(2));
+                    for (si, sym) in species.iter().enumerate() {
+                        let mut sum = 0.0;
+                        let mut cnt = 0usize;
+                        for (i, &val) in m.iter().enumerate() {
+                            if atoms.symbol(i).ok().as_deref() == Some(sym.as_str()) {
+                                sum += val;
+                                cnt += 1;
+                            }
+                        }
+                        if cnt > 0 && sum.abs() > 1e-8 {
+                            let avg = (sum / (cnt as f64)).clamp(-1.0, 1.0);
+                            set_key(
+                                &mut namelists,
+                                "system",
+                                format!("starting_magnetization({})", si + 1),
+                                Value::Float(avg),
+                            );
+                        }
+                    }
+                }
+                crate::core::atoms::MagneticMoments::NonCollinear(vecs) => {
+                    set_key(
+                        &mut namelists,
+                        "system",
+                        "noncolin".to_string(),
+                        Value::Bool(true),
+                    );
+                    for (si, sym) in species.iter().enumerate() {
+                        let mut sum = crate::core::vec3::Vec3::default();
+                        let mut cnt = 0usize;
+                        for (i, &v) in vecs.iter().enumerate() {
+                            if atoms.symbol(i).ok().as_deref() == Some(sym.as_str()) {
+                                sum += v;
+                                cnt += 1;
+                            }
+                        }
+                        if cnt > 0 && sum.norm() > 1e-8 {
+                            let avg = sum / (cnt as f64);
+                            let mag = avg.norm();
+                            let angle1 = (avg.z / mag).clamp(-1.0, 1.0).acos().to_degrees();
+                            let angle2 = avg.y.atan2(avg.x).to_degrees();
+                            set_key(
+                                &mut namelists,
+                                "system",
+                                format!("starting_magnetization({})", si + 1),
+                                Value::Float(mag.clamp(0.0, 1.0)),
+                            );
+                            set_key(
+                                &mut namelists,
+                                "system",
+                                format!("angle1({})", si + 1),
+                                Value::Float(angle1),
+                            );
+                            set_key(
+                                &mut namelists,
+                                "system",
+                                format!("angle2({})", si + 1),
+                                Value::Float(angle2),
+                            );
+                        }
+                    }
+                }
+                crate::core::atoms::MagneticMoments::None => {}
+            }
+        }
+
         for (key, value) in self.parameters().as_map()? {
             if RESERVED_KEYS.contains(key.as_str()) {
                 continue;
@@ -598,6 +669,40 @@ impl QuantumEspressoCalculator {
             let values = scan_numbers(&lines[magnetization]);
             if let Some(&v) = values.last() {
                 results.magmom = Some(v);
+            }
+        }
+        // Parse final per-atom magnetic moments (`atom:  1  charge: ... magn: ...`)
+        if let Some(last_block) = find_last_line(&lines, "Magnetic moment per site") {
+            let mut col_m = Vec::new();
+            let mut nc_m = Vec::new();
+            for line in lines.iter().skip(last_block + 1) {
+                let t = line.trim();
+                if t.is_empty() {
+                    if !col_m.is_empty() || !nc_m.is_empty() {
+                        break;
+                    }
+                    continue;
+                }
+                if !t.starts_with("atom:") {
+                    if !col_m.is_empty() || !nc_m.is_empty() {
+                        break;
+                    }
+                    continue;
+                }
+                if let Some(pos) = t.find("magn:") {
+                    let tail = &t[pos + 5..];
+                    let nums = scan_numbers(tail);
+                    if nums.len() >= 3 && tail.contains('(') {
+                        nc_m.push(crate::core::vec3::Vec3::new(nums[0], nums[1], nums[2]));
+                    } else if let Some(&m) = nums.first() {
+                        col_m.push(m);
+                    }
+                }
+            }
+            if !nc_m.is_empty() {
+                results.magmoms = crate::core::atoms::MagneticMoments::NonCollinear(nc_m);
+            } else if !col_m.is_empty() {
+                results.magmoms = crate::core::atoms::MagneticMoments::Collinear(col_m);
             }
         }
         let converged = find_last_line(&lines, "convergence has been achieved");

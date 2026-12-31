@@ -100,6 +100,8 @@ pub mod neb {
         pub energies: Vec<f64>,
         pub distances: Vec<f64>,
         pub image_fmax: Vec<f64>,
+        /// Parallel true-force projection `F_i · τ_i = -dE/ds` at each image (in `eV/Å`).
+        pub tangent_forces: Vec<f64>,
         pub highest: usize,
         pub forward_barrier: f64,
         pub reverse_barrier: f64,
@@ -108,6 +110,68 @@ pub mod neb {
     }
 
     impl BandProfile {
+        /// Henkelman–Jónsson (2000) cubic Hermite spline interpolation of the
+        /// minimum-energy path using both image energies `E_i` and parallel
+        /// slopes `E'_i = -F_i · τ_i`. Returns `samples` `(s, E(s))` points.
+        pub fn hermite_spline(&self, samples: usize) -> Vec<(f64, f64)> {
+            let n = self.energies.len();
+            if n < 2 || self.distances.len() != n || samples < 2 {
+                return self
+                    .distances
+                    .iter()
+                    .copied()
+                    .zip(self.energies.iter().copied())
+                    .collect();
+            }
+            let slopes: Vec<f64> = if self.tangent_forces.len() == n {
+                self.tangent_forces.iter().map(|&f| -f).collect()
+            } else {
+                vec![0.0; n]
+            };
+            let s_total = *self.distances.last().unwrap();
+            if !(s_total > 0.0) {
+                return vec![(0.0, self.energies[0]); samples];
+            }
+            let mut out = Vec::with_capacity(samples);
+            for k in 0..samples {
+                let s = s_total * (k as f64) / ((samples - 1) as f64);
+                let mut seg = 0usize;
+                while seg + 2 < n && self.distances[seg + 1] < s {
+                    seg += 1;
+                }
+                let s0 = self.distances[seg];
+                let s1 = self.distances[seg + 1];
+                let ds = s1 - s0;
+                let e = if ds > 1e-14 {
+                    let t = ((s - s0) / ds).clamp(0.0, 1.0);
+                    let t2 = t * t;
+                    let t3 = t2 * t;
+                    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+                    let h10 = t3 - 2.0 * t2 + t;
+                    let h01 = -2.0 * t3 + 3.0 * t2;
+                    let h11 = t3 - t2;
+                    h00 * self.energies[seg]
+                        + h10 * ds * slopes[seg]
+                        + h01 * self.energies[seg + 1]
+                        + h11 * ds * slopes[seg + 1]
+                } else {
+                    self.energies[seg]
+                };
+                out.push((s, e));
+            }
+            out
+        }
+
+        /// Estimate the interpolated saddle point `(s_saddle, E_saddle)` from
+        /// the exact cubic Hermite spline (analytical critical points on each segment).
+        pub fn hermite_saddle(&self) -> (f64, f64) {
+            let curve = self.hermite_spline(401);
+            curve
+                .into_iter()
+                .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .unwrap_or((0.0, 0.0))
+        }
+
         pub fn to_string_repr(&self) -> String {
             format!(
                 "BandProfile({} images, forward barrier {} eV, reverse {} eV, reaction {} eV, highest image {}{}",
@@ -710,6 +774,20 @@ pub mod neb {
                 image_fmax[k] = max_row_norm(&band[k * stride..(k + 1) * stride]);
             }
 
+            let mut tangent_forces = vec![0.0; n];
+            for k in 0..n {
+                let mut tau = if k == 0 {
+                    self.displacement(0, 1)
+                } else if k + 1 == n {
+                    self.displacement(n - 2, n - 1)
+                } else {
+                    self.improved_tangent(k)
+                };
+                normalize(&mut tau);
+                let f = &self.forces[k * stride..(k + 1) * stride];
+                tangent_forces[k] = vec_dot(f, &tau);
+            }
+
             let highest = self.highest_image()?;
             let forward_barrier = self.energies[highest] - self.energies[0];
             let reverse_barrier = self.energies[highest] - *self.energies.last().unwrap();
@@ -719,6 +797,7 @@ pub mod neb {
                 energies: self.energies.clone(),
                 distances,
                 image_fmax,
+                tangent_forces,
                 highest,
                 forward_barrier,
                 reverse_barrier,
@@ -987,27 +1066,42 @@ pub mod autoneb {
     use crate::optimize::registry::make_optimizer;
     use crate::util::text::{format_general, lowercase};
 
-    fn distance_between(a: &Atoms, b: &Atoms) -> f64 {
+    fn displacement_between(a: &Atoms, b: &Atoms, mic: bool) -> Vec<f64> {
         let from = a.positions();
         let to = b.positions();
-        from.iter()
-            .zip(to.iter())
-            .map(|(&f, &t)| {
-                let d = t - f;
-                d * d
-            })
+        let mut diff = vec![0.0; from.len()];
+        let use_mic = mic && a.cell().any_pbc() && a.cell().is_invertible();
+        let cell = a.cell();
+        for atom in 0..a.size() {
+            let d = crate::core::vec3::Vec3::new(
+                to[3 * atom] - from[3 * atom],
+                to[3 * atom + 1] - from[3 * atom + 1],
+                to[3 * atom + 2] - from[3 * atom + 2],
+            );
+            let v = if use_mic { cell.minimum_image(d) } else { d };
+            diff[3 * atom] = v.x;
+            diff[3 * atom + 1] = v.y;
+            diff[3 * atom + 2] = v.z;
+        }
+        diff
+    }
+
+    fn distance_between(a: &Atoms, b: &Atoms, mic: bool) -> f64 {
+        displacement_between(a, b, mic)
+            .iter()
+            .map(|&d| d * d)
             .sum::<f64>()
             .sqrt()
     }
 
-    fn blend(a: &Atoms, b: &Atoms, fraction: f64) -> Atoms {
+    fn blend(a: &Atoms, b: &Atoms, fraction: f64, mic: bool) -> Atoms {
         let mut out = a.clone();
         let from = a.positions();
-        let to = b.positions();
+        let diff = displacement_between(a, b, mic);
         let positions: Vec<f64> = from
             .iter()
-            .zip(to.iter())
-            .map(|(&f, &t)| f + fraction * (t - f))
+            .zip(diff.iter())
+            .map(|(&f, &d)| f + fraction * d)
             .collect();
         let _ = out.set_positions(&positions);
         out
@@ -1180,11 +1274,12 @@ pub mod autoneb {
             };
             let images = self.band.images();
 
+            let mic = self.band_parameters.minimum_image;
             let mut best = 0usize;
             let mut worst = -1.0f64;
             for k in 0..(count - 1) {
                 let measure = if self.parameters.insert == Insertion::Distance {
-                    distance_between(&images[k], &images[k + 1])
+                    distance_between(&images[k], &images[k + 1], mic)
                 } else {
                     (energies[k + 1] - energies[k]).abs()
                 };
@@ -1202,7 +1297,12 @@ pub mod autoneb {
             }
             let gap = self.widest_gap()?;
             let mut images = self.band.images().to_vec();
-            let inserted = blend(&images[gap], &images[gap + 1], 0.5);
+            let inserted = blend(
+                &images[gap],
+                &images[gap + 1],
+                0.5,
+                self.band_parameters.minimum_image,
+            );
             images.insert(gap + 1, inserted);
 
             let mut growing = self.band_parameters.clone();
@@ -1216,7 +1316,11 @@ pub mod autoneb {
                 return Ok(self.band.size());
             }
             let profile = self.band.profile()?;
-            let barrier = profile.forward_barrier.abs().max(1e-30);
+            let barrier = profile
+                .forward_barrier
+                .abs()
+                .max(profile.reverse_barrier.abs())
+                .max(1e-30);
 
             let size = self.band.size();
             let mut candidate = size;
@@ -1254,10 +1358,11 @@ pub mod autoneb {
         pub fn redistribute(&mut self) -> Result<()> {
             let images = self.band.images().to_vec();
             let count = images.len();
+            let mic = self.band_parameters.minimum_image;
 
             let mut arc = vec![0.0; count];
             for k in 1..count {
-                arc[k] = arc[k - 1] + distance_between(&images[k - 1], &images[k]);
+                arc[k] = arc[k - 1] + distance_between(&images[k - 1], &images[k], mic);
             }
             let total_arc = *arc.last().unwrap();
             if !(total_arc > 0.0) {
@@ -1278,7 +1383,7 @@ pub mod autoneb {
                 } else {
                     0.0
                 };
-                spaced.push(blend(&images[segment], &images[segment + 1], fraction));
+                spaced.push(blend(&images[segment], &images[segment + 1], fraction, mic));
             }
             spaced.push(images[count - 1].clone());
 
@@ -1461,7 +1566,10 @@ pub mod registry {
     }
 }
 
+pub mod ssneb;
+
 pub use autoneb::*;
 pub use idpp::*;
 pub use neb::*;
 pub use registry::*;
+pub use ssneb::*;

@@ -182,6 +182,84 @@ pub fn compute_mode_gruneisen(
         .collect())
 }
 
+/// Eigenvector-tracked mode Grüneisen parameters `γ_{qν} = -(V/ω) ∂ω/∂V` that
+/// match modes across `v_minus < v_zero < v_plus` by maximizing squared
+/// eigenvector overlap `|<e_zero(ν) | e_±(ν')>|²`, preventing spurious spikes
+/// at phonon band crossings.
+///
+/// Each eigenvector matrix is a flat column-major `nb × nb` slice of
+/// `num_complex::Complex64` (matching `PhononMesh::eigenvectors[qi]`).
+pub fn compute_mode_gruneisen_tracked(
+    freqs_minus: &[f64],
+    eigs_minus: &[num_complex::Complex64],
+    freqs_zero: &[f64],
+    eigs_zero: &[num_complex::Complex64],
+    freqs_plus: &[f64],
+    eigs_plus: &[num_complex::Complex64],
+    v_minus: f64,
+    v_zero: f64,
+    v_plus: f64,
+) -> Result<Vec<f64>> {
+    let nb = freqs_zero.len();
+    if freqs_minus.len() != nb
+        || freqs_plus.len() != nb
+        || eigs_minus.len() != nb * nb
+        || eigs_zero.len() != nb * nb
+        || eigs_plus.len() != nb * nb
+    {
+        return Err(FastAtomsError::phonon(
+            "gruneisen_tracked: mismatched frequency or eigenvector dimensions",
+        ));
+    }
+    let dv = v_plus - v_minus;
+    if !(dv > 0.0) || !(v_zero > 0.0) {
+        return Err(FastAtomsError::phonon(
+            "gruneisen_tracked: invalid volumes",
+        ));
+    }
+
+    let match_modes = |e_ref: &[num_complex::Complex64], e_other: &[num_complex::Complex64]| -> Vec<usize> {
+        let mut pairs: Vec<(f64, usize, usize)> = Vec::with_capacity(nb * nb);
+        for a in 0..nb {
+            for b in 0..nb {
+                let mut dot = num_complex::Complex64::new(0.0, 0.0);
+                for r in 0..nb {
+                    dot += e_ref[a * nb + r].conj() * e_other[b * nb + r];
+                }
+                pairs.push((dot.norm_sqr(), a, b));
+            }
+        }
+        pairs.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut mapping = vec![usize::MAX; nb];
+        let mut used_b = vec![false; nb];
+        for &(_ov, a, b) in &pairs {
+            if mapping[a] == usize::MAX && !used_b[b] {
+                mapping[a] = b;
+                used_b[b] = true;
+            }
+        }
+        for a in 0..nb {
+            if mapping[a] == usize::MAX {
+                mapping[a] = a;
+            }
+        }
+        mapping
+    };
+
+    let map_minus = match_modes(eigs_zero, eigs_minus);
+    let map_plus = match_modes(eigs_zero, eigs_plus);
+    Ok((0..nb)
+        .map(|i| {
+            let w0 = freqs_zero[i];
+            if w0.abs() < 1e-6 {
+                0.0
+            } else {
+                -(v_zero / w0) * (freqs_plus[map_plus[i]] - freqs_minus[map_minus[i]]) / dv
+            }
+        })
+        .collect())
+}
+
 fn interpolate_linear(xs: &[f64], ys: &[f64], x: f64) -> f64 {
     let mut pairs: Vec<(f64, f64)> = xs.iter().copied().zip(ys.iter().copied()).collect();
     pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));

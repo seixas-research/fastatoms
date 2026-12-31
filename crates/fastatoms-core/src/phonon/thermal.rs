@@ -121,6 +121,137 @@ pub fn compute_thermal_properties(
     })
 }
 
+/// Anisotropic Atomic Displacement Parameters (ADPs / Debye–Waller thermal
+/// ellipsoids `U_{αβ}(κ, T)` in `Å²`) computed from phonon eigenvectors on a
+/// Brillouin-zone mesh.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ThermalDisplacements {
+    pub temperatures_k: Vec<f64>,
+    /// Symmetric Cartesian 3×3 `U` tensor (in `Å²`), indexed `[t][atom]`.
+    pub u_cart: Vec<Vec<crate::core::vec3::Mat3>>,
+    /// Isotropic equivalent displacement `U_iso = (1/3) Tr(U)` (in `Å²`), `[t][atom]`.
+    pub u_iso: Vec<Vec<f64>>,
+}
+
+/// Compute anisotropic thermal displacement tensors (ADPs) in `Å²`:
+/// `U_{αβ}(κ, T) = (ħ / (2 N_q m_κ)) Σ_{qν} [(1 + 2 n_B(ω, T)) / ω] Re[e_{κα} e_{κβ}^*]`.
+pub fn compute_thermal_displacements(
+    mesh: &PhononMesh,
+    masses_amu: &[f64],
+    temperatures_k: &[f64],
+    cutoff_thz: f64,
+) -> Result<ThermalDisplacements> {
+    let eigs = mesh.eigenvectors.as_ref().ok_or_else(|| {
+        FastAtomsError::phonon(
+            "thermal_displacements: PhononMesh must be computed with eigenvectors=true",
+        )
+    })?;
+    let nat = mesh.unit_cell_size;
+    if masses_amu.len() != nat || nat == 0 {
+        return Err(FastAtomsError::phonon(
+            "thermal_displacements: masses_amu length must equal unit_cell_size",
+        ));
+    }
+    let total_weight: f64 = mesh.weights.iter().map(|&w| w as f64).sum();
+    if !(total_weight > 0.0) {
+        return Err(FastAtomsError::phonon(
+            "thermal_displacements: total mesh weight must be positive",
+        ));
+    }
+    // Prefactor ħ / (2 * m_amu * (2π * 1e12 Hz)) converted from m² to Å² (× 1e20):
+    // ħ = 1.054571817e-34 J·s, amu = 1.6605390666e-27 kg
+    const HBAR_SI: f64 = 1.054_571_817e-34;
+    const AMU_KG: f64 = 1.660_539_066_60e-27;
+    const TWO_PI_THZ: f64 = 2.0 * std::f64::consts::PI * 1e12;
+    let unit_pref_a2 = (HBAR_SI / (2.0 * AMU_KG * TWO_PI_THZ)) * 1e20;
+    let inv_w = 1.0 / total_weight;
+
+    let mut u_cart = Vec::with_capacity(temperatures_k.len());
+    let mut u_iso = Vec::with_capacity(temperatures_k.len());
+
+    for &t in temperatures_k {
+        if t < 0.0 || !t.is_finite() {
+            return Err(FastAtomsError::phonon(
+                "thermal_displacements: temperatures must be non-negative and finite",
+            ));
+        }
+        let mut mats = vec![crate::core::vec3::Mat3::default(); nat];
+        for (qi, freqs) in mesh.frequencies.iter().enumerate() {
+            let wq = mesh.weights[qi] as f64 * inv_w;
+            let eig = &eigs[qi];
+            for (b, &nu) in freqs.iter().enumerate() {
+                if nu <= cutoff_thz {
+                    continue;
+                }
+                let occ_factor = if t == 0.0 {
+                    1.0
+                } else {
+                    let x = (nu * H_THZ_TO_EV) / (KB_EV_PER_K * t);
+                    if x > 50.0 {
+                        1.0
+                    } else {
+                        1.0 + 2.0 / (x.exp() - 1.0).max(1e-300)
+                    }
+                };
+                let scale = wq * unit_pref_a2 * occ_factor / nu;
+                for kappa in 0..nat {
+                    let m_inv = scale / masses_amu[kappa].max(1e-12);
+                    for a in 0..3 {
+                        let ea = eig[(3 * kappa + a, b)];
+                        for c in 0..3 {
+                            let ec = eig[(3 * kappa + c, b)];
+                            mats[kappa][(a, c)] += m_inv * (ea * ec.conj()).re;
+                        }
+                    }
+                }
+            }
+        }
+        let iso: Vec<f64> = mats
+            .iter()
+            .map(|m| (m[(0, 0)] + m[(1, 1)] + m[(2, 2)]) / 3.0)
+            .collect();
+        u_cart.push(mats);
+        u_iso.push(iso);
+    }
+
+    Ok(ThermalDisplacements {
+        temperatures_k: temperatures_k.to_vec(),
+        u_cart,
+        u_iso,
+    })
+}
+
+/// Format CIF `_atom_site_aniso_U_*` loop block (Cartesian orthogonalized `U_ij`
+/// in `Å²`) ready for embedding in CIF files for VESTA / Mercury ORTEP rendering.
+pub fn format_cif_aniso_u(
+    atoms: &crate::core::atoms::Atoms,
+    u_tensors: &[crate::core::vec3::Mat3],
+) -> Result<String> {
+    if atoms.size() != u_tensors.len() {
+        return Err(FastAtomsError::phonon(
+            "format_cif_aniso_u: u_tensors length must match atoms count",
+        ));
+    }
+    let mut out = String::from(
+        "loop_\n_atom_site_aniso_label\n_atom_site_aniso_U_11\n_atom_site_aniso_U_22\n_atom_site_aniso_U_33\n_atom_site_aniso_U_12\n_atom_site_aniso_U_13\n_atom_site_aniso_U_23\n",
+    );
+    for (i, u) in u_tensors.iter().enumerate() {
+        let sym = atoms.symbol(i)?;
+        out.push_str(&format!(
+            "{}{} {:.6} {:.6} {:.6} {:.6} {:.6} {:.6}\n",
+            sym,
+            i + 1,
+            u[(0, 0)],
+            u[(1, 1)],
+            u[(2, 2)],
+            u[(0, 1)],
+            u[(0, 2)],
+            u[(1, 2)]
+        ));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

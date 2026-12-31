@@ -236,11 +236,19 @@ pub mod bands {
             let mut conduction = f64::INFINITY;
             let mut any_occupied = false;
             let mut any_empty = false;
+            let mut dirac_touch: Option<(usize, usize)> = None;
+            const TOUCH_TOL: f64 = 1e-6;
 
             for spin in 0..self.spins {
                 for k in 0..self.kpoints.len() {
+                    let mut touching_at_k = 0usize;
+                    let mut touch_band = 0usize;
                     for band in 0..self.bands {
                         let e = self.energy(spin, k, band)?;
+                        if (e - self.fermi_level).abs() <= TOUCH_TOL {
+                            touching_at_k += 1;
+                            touch_band = band;
+                        }
                         if e <= self.fermi_level {
                             if e > valence {
                                 valence = e;
@@ -257,7 +265,24 @@ pub mod bands {
                             any_empty = true;
                         }
                     }
+                    // Two or more bands degenerate right at the Fermi level (Dirac/Weyl semimetal)
+                    if touching_at_k >= 2 && dirac_touch.is_none() {
+                        dirac_touch = Some((k, touch_band));
+                    }
                 }
+            }
+            if let Some((dk, db)) = dirac_touch {
+                gap.valence_maximum = self.fermi_level;
+                gap.conduction_minimum = self.fermi_level;
+                gap.valence_kpoint = dk;
+                gap.conduction_kpoint = dk;
+                gap.direct_kpoint = dk;
+                gap.valence_band = db.saturating_sub(1);
+                gap.conduction_band = db;
+                gap.gap = 0.0;
+                gap.direct_gap = 0.0;
+                gap.direct = true;
+                return Ok(gap);
             }
             if !any_occupied || !any_empty {
                 return Err(FastAtomsError::electronic(
@@ -269,11 +294,12 @@ pub mod bands {
             gap.conduction_minimum = conduction;
             gap.gap = conduction - valence;
 
+            // Optical direct gap must conserve spin (ΔS = 0): compute within each spin channel.
             gap.direct_gap = f64::INFINITY;
-            for k in 0..self.kpoints.len() {
-                let mut highest = f64::NEG_INFINITY;
-                let mut lowest = f64::INFINITY;
-                for spin in 0..self.spins {
+            for spin in 0..self.spins {
+                for k in 0..self.kpoints.len() {
+                    let mut highest = f64::NEG_INFINITY;
+                    let mut lowest = f64::INFINITY;
                     for band in 0..self.bands {
                         let e = self.energy(spin, k, band)?;
                         if e <= self.fermi_level {
@@ -282,13 +308,13 @@ pub mod bands {
                             lowest = lowest.min(e);
                         }
                     }
-                }
-                if highest > f64::NEG_INFINITY
-                    && lowest < f64::INFINITY
-                    && (lowest - highest) < gap.direct_gap
-                {
-                    gap.direct_gap = lowest - highest;
-                    gap.direct_kpoint = k;
+                    if highest > f64::NEG_INFINITY
+                        && lowest < f64::INFINITY
+                        && (lowest - highest) < gap.direct_gap
+                    {
+                        gap.direct_gap = lowest - highest;
+                        gap.direct_kpoint = k;
+                    }
                 }
             }
             gap.direct = (gap.direct_gap - gap.gap).abs() < 1e-9;
@@ -922,9 +948,16 @@ pub mod bandpath {
             BravaisLattice::FCC,
             BravaisLattice::BCC,
             BravaisLattice::TET,
+            BravaisLattice::BCT,
             BravaisLattice::ORC,
+            BravaisLattice::ORCF,
+            BravaisLattice::ORCI,
+            BravaisLattice::ORCC,
             BravaisLattice::HEX,
             BravaisLattice::RHL,
+            BravaisLattice::MCL,
+            BravaisLattice::MCLC,
+            BravaisLattice::TRI,
         ]
     }
 
@@ -1064,16 +1097,221 @@ pub mod bandpath {
         }
     }
 
+    /// Setyawan & Curtarolo (2010) BCT1 (c < a) / BCT2 (c > a) special points.
+    fn body_centred_tetragonal(cell: &Cell) -> Tabulated {
+        let l = cell.lengths();
+        let a = l.x.max(1e-6);
+        let c = l.z.max(1e-6);
+        if c < a {
+            let eta = (1.0 + (c * c) / (a * a)) / 4.0;
+            Tabulated {
+                points: make_map(&[
+                    ("G", [0.0, 0.0, 0.0]),
+                    ("M", [-0.5, 0.5, 0.5]),
+                    ("N", [0.0, 0.5, 0.0]),
+                    ("P", [0.25, 0.25, 0.25]),
+                    ("X", [0.0, 0.0, 0.5]),
+                    ("Z", [eta, eta, -eta]),
+                    ("Z1", [-eta, 1.0 - eta, eta]),
+                ]),
+                path: "GXMGZPNZ1M,XP".to_string(),
+            }
+        } else {
+            let eta = (1.0 + (a * a) / (c * c)) / 4.0;
+            let zeta = (a * a) / (2.0 * c * c);
+            Tabulated {
+                points: make_map(&[
+                    ("G", [0.0, 0.0, 0.0]),
+                    ("N", [0.0, 0.5, 0.0]),
+                    ("P", [0.25, 0.25, 0.25]),
+                    ("S", [-eta, eta, eta]),
+                    ("S1", [eta, 1.0 - eta, -eta]),
+                    ("X", [0.0, 0.0, 0.5]),
+                    ("Y", [-zeta, zeta, 0.5]),
+                    ("Y1", [0.5, 0.5, -zeta]),
+                    ("Z", [0.5, 0.5, -0.5]),
+                ]),
+                path: "GXYSS1X,ZGY1NPG".to_string(),
+            }
+        }
+    }
+
+    /// Setyawan & Curtarolo (2010) ORCF (face-centred orthorhombic).
+    fn face_centred_orthorhombic(cell: &Cell) -> Tabulated {
+        let mut s = [cell.lengths().x, cell.lengths().y, cell.lengths().z];
+        s.sort_by(|a, b| a.total_cmp(b));
+        let (a, b, c) = (s[0].max(1e-6), s[1].max(1e-6), s[2].max(1e-6));
+        let zeta = (1.0 + (a * a) / (b * b) - (a * a) / (c * c)) / 4.0;
+        let eta = (1.0 + (a * a) / (b * b) + (a * a) / (c * c)) / 4.0;
+        Tabulated {
+            points: make_map(&[
+                ("G", [0.0, 0.0, 0.0]),
+                ("A", [0.5, 0.5 + zeta, zeta]),
+                ("A1", [0.5, 0.5 - zeta, 1.0 - zeta]),
+                ("L", [0.5, 0.5, 0.5]),
+                ("T", [1.0, 0.5, 0.5]),
+                ("X", [0.0, eta, eta]),
+                ("X1", [1.0, 1.0 - eta, 1.0 - eta]),
+                ("Y", [0.5, 0.0, 0.5]),
+                ("Z", [0.5, 0.5, 0.0]),
+            ]),
+            path: "GYTZGX,A1Y,TX1,XAZ,LG".to_string(),
+        }
+    }
+
+    /// Setyawan & Curtarolo (2010) ORCI (body-centred orthorhombic).
+    fn body_centred_orthorhombic(cell: &Cell) -> Tabulated {
+        let mut s = [cell.lengths().x, cell.lengths().y, cell.lengths().z];
+        s.sort_by(|a, b| a.total_cmp(b));
+        let (a, b, c) = (s[0].max(1e-6), s[1].max(1e-6), s[2].max(1e-6));
+        let zeta = (1.0 + (a * a) / (c * c)) / 4.0;
+        let eta = (1.0 + (b * b) / (c * c)) / 4.0;
+        let delta = (b * b - a * a) / (4.0 * c * c);
+        let mu = (a * a + b * b) / (4.0 * c * c);
+        Tabulated {
+            points: make_map(&[
+                ("G", [0.0, 0.0, 0.0]),
+                ("L", [-mu, mu, 0.5 - delta]),
+                ("L1", [mu, -mu, 0.5 + delta]),
+                ("L2", [0.5 - delta, 0.5 + delta, -mu]),
+                ("R", [0.0, 0.5, 0.0]),
+                ("S", [0.5, 0.0, 0.0]),
+                ("T", [0.0, 0.0, 0.5]),
+                ("W", [0.25, 0.25, 0.25]),
+                ("X", [-zeta, zeta, zeta]),
+                ("X1", [zeta, 1.0 - zeta, -zeta]),
+                ("Y", [eta, -eta, eta]),
+                ("Y1", [1.0 - eta, eta, -eta]),
+                ("Z", [0.5, 0.5, -0.5]),
+            ]),
+            path: "GXLTL1ZG,X1Y,SW,RW,TW".to_string(),
+        }
+    }
+
+    /// Setyawan & Curtarolo (2010) ORCC (base-centred orthorhombic).
+    fn base_centred_orthorhombic(cell: &Cell) -> Tabulated {
+        let l = cell.lengths();
+        let a = l.x.max(1e-6);
+        let b = l.y.max(1e-6);
+        let zeta = (1.0 + (a * a) / (b * b)) / 4.0;
+        Tabulated {
+            points: make_map(&[
+                ("G", [0.0, 0.0, 0.0]),
+                ("A", [zeta, zeta, 0.5]),
+                ("A1", [-zeta, 1.0 - zeta, 0.5]),
+                ("R", [0.0, 0.5, 0.5]),
+                ("S", [0.0, 0.5, 0.0]),
+                ("T", [-0.5, 0.5, 0.5]),
+                ("X", [zeta, zeta, 0.0]),
+                ("X1", [-zeta, 1.0 - zeta, 0.0]),
+                ("Y", [-0.5, 0.5, 0.0]),
+                ("Z", [0.0, 0.0, 0.5]),
+            ]),
+            path: "GXSRAZGY,X1A1TY,ZT".to_string(),
+        }
+    }
+
+    /// Setyawan & Curtarolo (2010) MCL (primitive monoclinic).
+    fn monoclinic(cell: &Cell) -> Tabulated {
+        let l = cell.lengths();
+        let angles = cell.angles();
+        let b = l.y.max(1e-6);
+        let c = l.z.max(1e-6);
+        let alpha = angles.x.to_radians();
+        let eta = (1.0 - (b / c) * alpha.cos()) / (2.0 * alpha.sin().powi(2).max(1e-6));
+        let nu = 0.5 - eta * (c / b) * alpha.cos();
+        Tabulated {
+            points: make_map(&[
+                ("G", [0.0, 0.0, 0.0]),
+                ("A", [0.5, 0.5, 0.0]),
+                ("C", [0.0, 0.5, 0.5]),
+                ("D", [0.5, 0.0, 0.5]),
+                ("D1", [0.5, 0.0, -0.5]),
+                ("E", [0.5, 0.5, 0.5]),
+                ("H", [0.0, eta, 1.0 - nu]),
+                ("H1", [0.0, 1.0 - eta, nu]),
+                ("H2", [0.0, eta, -nu]),
+                ("M", [0.5, eta, 1.0 - nu]),
+                ("M1", [0.5, 1.0 - eta, nu]),
+                ("M2", [0.5, eta, -nu]),
+                ("X", [0.0, 0.5, 0.0]),
+                ("Y", [0.0, 0.0, 0.5]),
+                ("Y1", [0.0, 0.0, -0.5]),
+                ("Z", [0.5, 0.0, 0.0]),
+            ]),
+            path: "GYHCEM1AXH1,MDZ,YD".to_string(),
+        }
+    }
+
+    /// Setyawan & Curtarolo (2010) MCLC (base-centred monoclinic, MCLC1/3 form).
+    fn base_centred_monoclinic(cell: &Cell) -> Tabulated {
+        let l = cell.lengths();
+        let angles = cell.angles();
+        let a = l.x.max(1e-6);
+        let b = l.y.max(1e-6);
+        let c = l.z.max(1e-6);
+        let alpha = angles.x.to_radians();
+        let sin_a = alpha.sin().max(1e-6);
+        let cos_a = alpha.cos();
+        let zeta = (2.0 - b * cos_a / c) / (4.0 * sin_a * sin_a);
+        let eta = 0.5 + 2.0 * zeta * c * cos_a / b;
+        let psi = 0.75 - (a * a) / (4.0 * b * b * sin_a * sin_a);
+        let phi = psi + (0.75 - psi) * b * cos_a / c;
+        Tabulated {
+            points: make_map(&[
+                ("G", [0.0, 0.0, 0.0]),
+                ("N", [0.5, 0.0, 0.0]),
+                ("N1", [0.0, -0.5, 0.0]),
+                ("F", [1.0 - zeta, 1.0 - zeta, 1.0 - eta]),
+                ("F1", [zeta, zeta, eta]),
+                ("F2", [-zeta, -zeta, 1.0 - eta]),
+                ("I", [phi, 1.0 - phi, 0.5]),
+                ("I1", [1.0 - phi, phi - 1.0, 0.5]),
+                ("L", [0.5, 0.5, 0.5]),
+                ("M", [0.5, 0.0, 0.5]),
+                ("X", [1.0 - psi, psi - 1.0, 0.0]),
+                ("X1", [psi, 1.0 - psi, 0.0]),
+                ("Y", [0.5, 0.5, 0.0]),
+                ("Y1", [-0.5, -0.5, 0.0]),
+                ("Z", [0.0, 0.0, 0.5]),
+            ]),
+            path: "GYFLI,I1ZF1,YX1,XGN,MG".to_string(),
+        }
+    }
+
+    /// Setyawan & Curtarolo (2010) TRI1a/TRI1b (triclinic).
+    fn triclinic() -> Tabulated {
+        Tabulated {
+            points: make_map(&[
+                ("G", [0.0, 0.0, 0.0]),
+                ("X", [0.5, 0.0, 0.0]),
+                ("Y", [0.0, 0.5, 0.0]),
+                ("Z", [0.0, 0.0, 0.5]),
+                ("L", [0.5, 0.5, 0.0]),
+                ("M", [0.0, 0.5, 0.5]),
+                ("N", [0.5, 0.0, 0.5]),
+                ("R", [0.5, 0.5, 0.5]),
+            ]),
+            path: "XGY,LGZ,NGM,RG".to_string(),
+        }
+    }
+
     fn table_for(lattice: BravaisLattice, cell: &Cell) -> Option<Tabulated> {
         match lattice {
             BravaisLattice::CUB => Some(cubic()),
             BravaisLattice::FCC => Some(face_centred_cubic()),
             BravaisLattice::BCC => Some(body_centred_cubic()),
             BravaisLattice::TET => Some(tetragonal()),
+            BravaisLattice::BCT => Some(body_centred_tetragonal(cell)),
             BravaisLattice::ORC => Some(orthorhombic()),
+            BravaisLattice::ORCF => Some(face_centred_orthorhombic(cell)),
+            BravaisLattice::ORCI => Some(body_centred_orthorhombic(cell)),
+            BravaisLattice::ORCC => Some(base_centred_orthorhombic(cell)),
             BravaisLattice::HEX => Some(hexagonal()),
             BravaisLattice::RHL => Some(rhombohedral(cell.angles().x)),
-            _ => None,
+            BravaisLattice::MCL => Some(monoclinic(cell)),
+            BravaisLattice::MCLC => Some(base_centred_monoclinic(cell)),
+            BravaisLattice::TRI => Some(triclinic()),
         }
     }
 

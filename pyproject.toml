@@ -5,7 +5,7 @@ build-backend = "maturin"
 
 [project]
 name = "fastatoms"
-version = "0.3.1"
+version = "0.3.2"
 description = "High-performance Rust core for atomistic simulations, driven from Python"
 readme = "README.md"
 license = { file = "LICENSE" }

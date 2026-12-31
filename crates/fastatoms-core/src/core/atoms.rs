@@ -19,6 +19,146 @@ pub struct ExtraArray {
     pub ncols: usize,
 }
 
+/// First-class atomic magnetic moment representation in Bohr magnetons (`μ_B`).
+///
+/// Under any spatial orthogonal transformation `R ∈ O(3)` (in row-vector
+/// convention `r' = r * R`), non-collinear magnetic moments transform as
+/// **axial vectors (pseudovectors)**: `m' = det(R) * (m * R)`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum MagneticMoments {
+    #[default]
+    None,
+    /// Collinear scalar magnetic moments `m_z` per atom (in `μ_B`).
+    Collinear(Vec<f64>),
+    /// 3D non-collinear axial vector magnetic moments `(m_x, m_y, m_z)` per atom (in `μ_B`).
+    NonCollinear(Vec<Vec3>),
+}
+
+impl MagneticMoments {
+    #[inline]
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    #[inline]
+    pub fn is_collinear(&self) -> bool {
+        matches!(self, Self::Collinear(_))
+    }
+
+    #[inline]
+    pub fn is_noncollinear(&self) -> bool {
+        matches!(self, Self::NonCollinear(_))
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Collinear(v) => v.len(),
+            Self::NonCollinear(v) => v.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Return all moments as 3D Cartesian vectors (promoting collinear scalars
+    /// to `(0, 0, m_z)` and `None` to zero vectors of length `natoms`).
+    pub fn as_vectors(&self, natoms: usize) -> Vec<Vec3> {
+        match self {
+            Self::None => vec![Vec3::default(); natoms],
+            Self::Collinear(v) => v.iter().map(|&mz| Vec3::new(0.0, 0.0, mz)).collect(),
+            Self::NonCollinear(v) => v.clone(),
+        }
+    }
+
+    /// Total net magnetic moment vector `Σ_i m_i` in `μ_B`.
+    pub fn total_moment(&self) -> Vec3 {
+        match self {
+            Self::None => Vec3::default(),
+            Self::Collinear(v) => Vec3::new(0.0, 0.0, v.iter().copied().sum()),
+            Self::NonCollinear(v) => v.iter().copied().fold(Vec3::default(), |a, b| a + b),
+        }
+    }
+
+    /// Maximum single-atom moment norm `max_i |m_i|` in `μ_B`.
+    pub fn max_norm(&self) -> f64 {
+        match self {
+            Self::None => 0.0,
+            Self::Collinear(v) => v.iter().map(|x| x.abs()).fold(0.0, f64::max),
+            Self::NonCollinear(v) => v.iter().map(|m| m.norm()).fold(0.0, f64::max),
+        }
+    }
+
+    /// Transform non-collinear moments as axial vectors `m' = det(R) * (m * R)`
+    /// (row-vector convention matching `Atoms::rotate_around`).
+    pub fn rotate_axial(&mut self, rot: Mat3) {
+        if let Self::NonCollinear(vecs) = self {
+            let det = if rot.determinant() >= 0.0 { 1.0 } else { -1.0 };
+            for m in vecs.iter_mut() {
+                *m = (*m * rot) * det;
+            }
+        }
+    }
+
+    pub fn subset(&self, indices: &[usize]) -> Self {
+        match self {
+            Self::None => Self::None,
+            Self::Collinear(v) => Self::Collinear(indices.iter().map(|&i| v[i]).collect()),
+            Self::NonCollinear(v) => Self::NonCollinear(indices.iter().map(|&i| v[i]).collect()),
+        }
+    }
+
+    pub fn tile(&self, copies: usize) -> Self {
+        match self {
+            Self::None => Self::None,
+            Self::Collinear(v) => {
+                let mut out = Vec::with_capacity(v.len() * copies);
+                for _ in 0..copies {
+                    out.extend_from_slice(v);
+                }
+                Self::Collinear(out)
+            }
+            Self::NonCollinear(v) => {
+                let mut out = Vec::with_capacity(v.len() * copies);
+                for _ in 0..copies {
+                    out.extend_from_slice(v);
+                }
+                Self::NonCollinear(out)
+            }
+        }
+    }
+
+    pub fn resize(&mut self, n: usize) {
+        match self {
+            Self::None => {}
+            Self::Collinear(v) => v.resize(n, 0.0),
+            Self::NonCollinear(v) => v.resize(n, Vec3::default()),
+        }
+    }
+
+    pub fn extend_with(&mut self, other: &Self, n_this: usize, n_other: usize) {
+        if self.is_none() && other.is_none() {
+            return;
+        }
+        if self.is_noncollinear() || other.is_noncollinear() {
+            let mut merged = self.as_vectors(n_this);
+            merged.extend_from_slice(&other.as_vectors(n_other));
+            *self = Self::NonCollinear(merged);
+        } else {
+            let mut merged = match self {
+                Self::Collinear(v) => v.clone(),
+                _ => vec![0.0; n_this],
+            };
+            match other {
+                Self::Collinear(v) => merged.extend_from_slice(v),
+                _ => merged.resize(n_this + n_other, 0.0),
+            }
+            *self = Self::Collinear(merged);
+        }
+    }
+}
+
 fn is_reserved_array_name(name: &str) -> bool {
     matches!(
         name,
@@ -85,6 +225,7 @@ pub struct Atoms {
     masses: Vec<f64>,
     momenta: Vec<f64>,
     charges: Vec<f64>,
+    magmoms: MagneticMoments,
     info: Value,
     tags: Vec<i32>,
     extra: BTreeMap<String, ExtraArray>,
@@ -113,6 +254,7 @@ impl Default for Atoms {
             masses: Vec::new(),
             momenta: Vec::new(),
             charges: Vec::new(),
+            magmoms: MagneticMoments::None,
             info: Value::empty_map(),
             tags: Vec::new(),
             extra: BTreeMap::new(),
@@ -215,6 +357,7 @@ impl Atoms {
         if !self.tags.is_empty() {
             self.tags.resize(n, 0);
         }
+        self.magmoms.resize(n);
         for array in self.extra.values_mut() {
             array.data.resize(n * array.ncols, 0.0);
         }
@@ -588,6 +731,57 @@ impl Atoms {
         Ok(())
     }
 
+    pub fn has_magmoms(&self) -> bool {
+        !self.magmoms.is_none()
+    }
+
+    pub fn magmoms(&self) -> &MagneticMoments {
+        &self.magmoms
+    }
+
+    pub fn clear_magmoms(&mut self) {
+        self.magmoms = MagneticMoments::None;
+    }
+
+    pub fn set_magmoms(&mut self, magmoms: MagneticMoments) -> Result<()> {
+        match &magmoms {
+            MagneticMoments::None => {
+                self.magmoms = MagneticMoments::None;
+                Ok(())
+            }
+            MagneticMoments::Collinear(v) => {
+                require_length("set_magmoms(collinear)", v.len(), self.size())?;
+                self.magmoms = magmoms;
+                Ok(())
+            }
+            MagneticMoments::NonCollinear(v) => {
+                require_length("set_magmoms(noncollinear)", v.len(), self.size())?;
+                self.magmoms = magmoms;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn set_collinear_magmoms(&mut self, moments: Vec<f64>) -> Result<()> {
+        if moments.is_empty() {
+            self.magmoms = MagneticMoments::None;
+            return Ok(());
+        }
+        require_length("set_collinear_magmoms", moments.len(), self.size())?;
+        self.magmoms = MagneticMoments::Collinear(moments);
+        Ok(())
+    }
+
+    pub fn set_noncollinear_magmoms(&mut self, moments: Vec<Vec3>) -> Result<()> {
+        if moments.is_empty() {
+            self.magmoms = MagneticMoments::None;
+            return Ok(());
+        }
+        require_length("set_noncollinear_magmoms", moments.len(), self.size())?;
+        self.magmoms = MagneticMoments::NonCollinear(moments);
+        Ok(())
+    }
+
     pub fn set_array(&mut self, name: &str, data: Vec<f64>, ncols: usize) -> Result<()> {
         if is_reserved_array_name(name) {
             return Err(FastAtomsError::invalid_argument(format!(
@@ -781,6 +975,7 @@ impl Atoms {
                 p.store(&mut self.momenta[3 * i..3 * i + 3]);
             }
         }
+        self.magmoms.rotate_axial(rot);
         Ok(())
     }
 
@@ -956,6 +1151,7 @@ impl Atoms {
         merge_optional(&mut self.momenta, &other.momenta, n_this, n_other, 3, 0.0);
         merge_optional(&mut self.charges, &other.charges, n_this, n_other, 1, 0.0);
         merge_optional(&mut self.tags, &other.tags, n_this, n_other, 1, 0);
+        self.magmoms.extend_with(&other.magmoms, n_this, n_other);
 
         for (name, array) in &mut self.extra {
             if let Some(other_arr) = other.extra.get(name) {
@@ -996,6 +1192,7 @@ impl Atoms {
         out.momenta = gather(&self.momenta, 3, indices);
         out.charges = gather(&self.charges, 1, indices);
         out.tags = gather(&self.tags, 1, indices);
+        out.magmoms = self.magmoms.subset(indices);
         for (name, array) in &self.extra {
             out.extra.insert(
                 name.clone(),
@@ -1078,6 +1275,7 @@ impl Atoms {
         out.momenta = tile(&self.momenta, images);
         out.charges = tile(&self.charges, images);
         out.tags = tile(&self.tags, images);
+        out.magmoms = self.magmoms.tile(images);
         for (name, array) in &self.extra {
             out.extra.insert(
                 name.clone(),
@@ -1233,6 +1431,7 @@ impl Atoms {
         self.masses = other.masses;
         self.momenta = other.momenta;
         self.charges = other.charges;
+        self.magmoms = other.magmoms;
         self.info = other.info;
         self.tags = other.tags;
         self.extra = other.extra;

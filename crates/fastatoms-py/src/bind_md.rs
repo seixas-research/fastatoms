@@ -17,10 +17,11 @@ use fastatoms_core::md::{
     momentum_degrees_of_freedom as core_momentum_degrees_of_freedom,
     rescale_to_temperature as core_rescale_to_temperature, set_maxwell_boltzmann_velocities,
     thermostat_names as core_thermostat_names, total_stress as core_total_stress, Barostat,
-    BerendsenBarostat, BerendsenThermostat, Constraints, Dynamics, DynamicsResult, DynamicsStep,
-    DynamicsStopReason, EulerIntegrator, Integrator, LangevinThermostat, LeapfrogIntegrator,
-    NoseHooverThermostat, NoseThermostat, ParrinelloRahmanBarostat, Thermostat, TrajectoryOptions,
-    TrajectoryWriter, VelocityVerletIntegrator,
+    BerendsenBarostat, BerendsenThermostat, CRescaleBarostat, Constraints, CsvrThermostat,
+    Dynamics, DynamicsResult, DynamicsStep, DynamicsStopReason, EulerIntegrator, Integrator,
+    LangevinThermostat, LeapfrogIntegrator, NoseHooverThermostat, NoseThermostat,
+    ParrinelloRahmanBarostat, Thermostat, TrajectoryOptions, TrajectoryWriter,
+    VelocityVerletIntegrator,
 };
 
 use crate::bind_atoms::PyAtoms;
@@ -312,6 +313,7 @@ impl PyThermostat {
 pub fn thermostat_arc_to_py(py: Python<'_>, th: Arc<Mutex<dyn Thermostat>>) -> PyResult<Py<PyAny>> {
     enum Kind {
         Berendsen,
+        Csvr,
         Langevin,
         Nose,
         NoseHoover,
@@ -324,6 +326,8 @@ pub fn thermostat_arc_to_py(py: Python<'_>, th: Arc<Mutex<dyn Thermostat>>) -> P
         let any = guard.as_any();
         if any.is::<BerendsenThermostat>() {
             Kind::Berendsen
+        } else if any.is::<CsvrThermostat>() {
+            Kind::Csvr
         } else if any.is::<LangevinThermostat>() {
             Kind::Langevin
         } else if any.is::<NoseThermostat>() {
@@ -338,6 +342,11 @@ pub fn thermostat_arc_to_py(py: Python<'_>, th: Arc<Mutex<dyn Thermostat>>) -> P
     match kind {
         Kind::Berendsen => Ok(
             Bound::new(py, PyClassInitializer::from(base).add_subclass(PyBerendsenThermostat))?
+                .into_any()
+                .unbind(),
+        ),
+        Kind::Csvr => Ok(
+            Bound::new(py, PyClassInitializer::from(base).add_subclass(PyCSVR))?
                 .into_any()
                 .unbind(),
         ),
@@ -398,6 +407,33 @@ impl PyBerendsenThermostat {
             inner: Arc::new(Mutex::new(th)),
         })
         .add_subclass(Self))
+    }
+}
+
+#[pyclass(name = "CSVR", extends = PyThermostat)]
+pub struct PyCSVR;
+
+#[pymethods]
+impl PyCSVR {
+    #[new]
+    #[pyo3(signature = (**kwargs))]
+    fn new(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<PyClassInitializer<Self>> {
+        let params = kwargs_to_value(kwargs)?;
+        let th = CsvrThermostat::new(params).map_err(to_py_err)?;
+        Ok(PyClassInitializer::from(PyThermostat {
+            inner: Arc::new(Mutex::new(th)),
+        })
+        .add_subclass(Self))
+    }
+
+    #[getter]
+    fn heat(slf: PyRef<'_, Self>) -> PyResult<f64> {
+        let guard = slf.as_super().lock()?;
+        let c = guard
+            .as_any()
+            .downcast_ref::<CsvrThermostat>()
+            .ok_or_else(|| PyRuntimeError::new_err("not a CsvrThermostat"))?;
+        Ok(c.heat())
     }
 }
 
@@ -558,6 +594,7 @@ impl PyBarostat {
 pub fn barostat_arc_to_py(py: Python<'_>, bar: Arc<Mutex<dyn Barostat>>) -> PyResult<Py<PyAny>> {
     enum Kind {
         Berendsen,
+        CRescale,
         ParrinelloRahman,
         Base,
     }
@@ -568,6 +605,8 @@ pub fn barostat_arc_to_py(py: Python<'_>, bar: Arc<Mutex<dyn Barostat>>) -> PyRe
         let any = guard.as_any();
         if any.is::<BerendsenBarostat>() {
             Kind::Berendsen
+        } else if any.is::<CRescaleBarostat>() {
+            Kind::CRescale
         } else if any.is::<ParrinelloRahmanBarostat>() {
             Kind::ParrinelloRahman
         } else {
@@ -578,6 +617,11 @@ pub fn barostat_arc_to_py(py: Python<'_>, bar: Arc<Mutex<dyn Barostat>>) -> PyRe
     match kind {
         Kind::Berendsen => Ok(
             Bound::new(py, PyClassInitializer::from(base).add_subclass(PyBerendsenBarostat))?
+                .into_any()
+                .unbind(),
+        ),
+        Kind::CRescale => Ok(
+            Bound::new(py, PyClassInitializer::from(base).add_subclass(PyCRescale))?
                 .into_any()
                 .unbind(),
         ),
@@ -642,6 +686,33 @@ impl PyBerendsenBarostat {
             .as_any()
             .downcast_ref::<BerendsenBarostat>()
             .ok_or_else(|| PyRuntimeError::new_err("not a BerendsenBarostat"))?;
+        b.compressibility().map_err(to_py_err)
+    }
+}
+
+#[pyclass(name = "CRescale", extends = PyBarostat)]
+pub struct PyCRescale;
+
+#[pymethods]
+impl PyCRescale {
+    #[new]
+    #[pyo3(signature = (**kwargs))]
+    fn new(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<PyClassInitializer<Self>> {
+        let params = kwargs_to_value(kwargs)?;
+        let b = CRescaleBarostat::new(params).map_err(to_py_err)?;
+        Ok(PyClassInitializer::from(PyBarostat {
+            inner: Arc::new(Mutex::new(b)),
+        })
+        .add_subclass(Self))
+    }
+
+    #[getter]
+    fn compressibility(slf: PyRef<'_, Self>) -> PyResult<f64> {
+        let guard = slf.as_super().lock()?;
+        let b = guard
+            .as_any()
+            .downcast_ref::<CRescaleBarostat>()
+            .ok_or_else(|| PyRuntimeError::new_err("not a CRescaleBarostat"))?;
         b.compressibility().map_err(to_py_err)
     }
 }
@@ -1379,6 +1450,226 @@ impl PyBiasCalculator {
     }
 }
 
+#[pyclass(name = "SpinHamiltonian")]
+pub struct PySpinHamiltonian {
+    inner: fastatoms_core::md::spin::SpinHamiltonian,
+}
+
+#[pymethods]
+impl PySpinHamiltonian {
+    #[new]
+    #[pyo3(signature = (moments_mub, anisotropy_ev=None, anisotropy_axis=None, external_field_t=None))]
+    fn new(
+        moments_mub: Vec<f64>,
+        anisotropy_ev: Option<Vec<f64>>,
+        anisotropy_axis: Option<[f64; 3]>,
+        external_field_t: Option<[f64; 3]>,
+    ) -> PyResult<Self> {
+        let n = moments_mub.len();
+        let mut ham = fastatoms_core::md::spin::SpinHamiltonian::new(n, moments_mub)
+            .map_err(to_py_err)?;
+        if let Some(k) = anisotropy_ev {
+            if k.len() != n {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "anisotropy_ev length must equal number of spins",
+                ));
+            }
+            ham.anisotropy_ev = k;
+        }
+        if let Some(ax) = anisotropy_axis {
+            ham.anisotropy_axis = fastatoms_core::core::vec3::Vec3::new(ax[0], ax[1], ax[2]);
+        }
+        if let Some(b) = external_field_t {
+            ham.external_field_t = fastatoms_core::core::vec3::Vec3::new(b[0], b[1], b[2]);
+        }
+        Ok(Self { inner: ham })
+    }
+
+    #[pyo3(signature = (i, j, j_ev, dmi_ev=None))]
+    fn add_pair(&mut self, i: usize, j: usize, j_ev: f64, dmi_ev: Option<[f64; 3]>) {
+        let dmi = dmi_ev
+            .map(|d| fastatoms_core::core::vec3::Vec3::new(d[0], d[1], d[2]))
+            .unwrap_or_default();
+        self.inner.pairs.push(fastatoms_core::md::spin::ExchangePair {
+            i,
+            j,
+            j_ev,
+            dmi_ev: dmi,
+        });
+    }
+
+    fn energy_and_fields<'py>(
+        &self,
+        py: Python<'py>,
+        spins: &Bound<'_, PyAny>,
+    ) -> PyResult<(f64, Bound<'py, PyArray2<f64>>)> {
+        let n = self.inner.n_spins;
+        let flat = crate::helpers::as_flat_doubles(spins, n, 3, "spins")?;
+        let vecs: Vec<_> = flat
+            .chunks_exact(3)
+            .map(|c| fastatoms_core::core::vec3::Vec3::new(c[0], c[1], c[2]))
+            .collect();
+        let (e, h) = self.inner.energy_and_fields(&vecs).map_err(to_py_err)?;
+        let mut h_flat = Vec::with_capacity(3 * n);
+        for v in h {
+            h_flat.push(v.x);
+            h_flat.push(v.y);
+            h_flat.push(v.z);
+        }
+        Ok((e, crate::helpers::vec_to_array2(py, h_flat, n, 3)?))
+    }
+
+    #[pyo3(signature = (spins, dt_fs, steps=1, gilbert_alpha=0.05))]
+    fn run_llg<'py>(
+        &self,
+        py: Python<'py>,
+        spins: &Bound<'_, PyAny>,
+        dt_fs: f64,
+        steps: usize,
+        gilbert_alpha: f64,
+    ) -> PyResult<(f64, Bound<'py, PyArray2<f64>>)> {
+        let n = self.inner.n_spins;
+        let flat = crate::helpers::as_flat_doubles(spins, n, 3, "spins")?;
+        let mut vecs: Vec<_> = flat
+            .chunks_exact(3)
+            .map(|c| fastatoms_core::core::vec3::Vec3::new(c[0], c[1], c[2]).normalized())
+            .collect();
+        let ham = self.inner.clone();
+        let (energy, final_vecs) = py
+            .detach(move || {
+                let mut e = ham.energy_and_fields(&vecs)?.0;
+                for _ in 0..steps {
+                    e = fastatoms_core::md::spin::step_llg(&ham, &mut vecs, dt_fs, gilbert_alpha)?;
+                }
+                Ok::<_, fastatoms_core::error::FastAtomsError>((e, vecs))
+            })
+            .map_err(to_py_err)?;
+        let mut out_flat = Vec::with_capacity(3 * n);
+        for v in final_vecs {
+            out_flat.push(v.x);
+            out_flat.push(v.y);
+            out_flat.push(v.z);
+        }
+        Ok((energy, crate::helpers::vec_to_array2(py, out_flat, n, 3)?))
+    }
+
+    #[pyo3(signature = (initial, final_spins, n_images=7, spring_ev=0.1, climbing=true, fmax_ev=1e-5, max_steps=1000))]
+    fn run_gneb<'py>(
+        &self,
+        py: Python<'py>,
+        initial: &Bound<'_, PyAny>,
+        final_spins: &Bound<'_, PyAny>,
+        n_images: usize,
+        spring_ev: f64,
+        climbing: bool,
+        fmax_ev: f64,
+        max_steps: usize,
+    ) -> PyResult<Py<PyDict>> {
+        let n = self.inner.n_spins;
+        let f0 = crate::helpers::as_flat_doubles(initial, n, 3, "initial")?;
+        let f1 = crate::helpers::as_flat_doubles(final_spins, n, 3, "final_spins")?;
+        let s0: Vec<_> = f0
+            .chunks_exact(3)
+            .map(|c| fastatoms_core::core::vec3::Vec3::new(c[0], c[1], c[2]).normalized())
+            .collect();
+        let s1: Vec<_> = f1
+            .chunks_exact(3)
+            .map(|c| fastatoms_core::core::vec3::Vec3::new(c[0], c[1], c[2]).normalized())
+            .collect();
+        let ham = self.inner.clone();
+        let res = py
+            .detach(move || {
+                fastatoms_core::md::spin::run_gneb(
+                    &ham, &s0, &s1, n_images, spring_ev, climbing, fmax_ev, max_steps,
+                )
+            })
+            .map_err(to_py_err)?;
+        let dict = PyDict::new(py);
+        dict.set_item("energies_ev", vec_to_array1(py, res.energies_ev))?;
+        dict.set_item("reaction_coords", vec_to_array1(py, res.reaction_coords))?;
+        dict.set_item("forward_barrier_ev", res.forward_barrier_ev)?;
+        dict.set_item("reverse_barrier_ev", res.reverse_barrier_ev)?;
+        dict.set_item("max_force_ev", res.max_force_ev)?;
+        dict.set_item("steps", res.steps)?;
+        dict.set_item("converged", res.converged)?;
+        let imgs: PyResult<Vec<Bound<'py, PyArray2<f64>>>> = res
+            .images
+            .into_iter()
+            .map(|frame| {
+                let mut flat = Vec::with_capacity(3 * n);
+                for v in frame {
+                    flat.push(v.x);
+                    flat.push(v.y);
+                    flat.push(v.z);
+                }
+                crate::helpers::vec_to_array2(py, flat, n, 3)
+            })
+            .collect();
+        dict.set_item("images", imgs?)?;
+        Ok(dict.unbind())
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (atoms, bonds, timestep_fs=0.5, steps=100, gilbert_damping=0.0, spin_substeps=4, external_field_t=[0.0, 0.0, 0.0]))]
+#[allow(clippy::too_many_arguments)]
+fn run_coupled_spin_lattice_dynamics<'py>(
+    py: Python<'py>,
+    atoms: &PyAtoms,
+    bonds: Vec<(usize, usize, f64, f64, f64)>,
+    timestep_fs: f64,
+    steps: usize,
+    gilbert_damping: f64,
+    spin_substeps: usize,
+    external_field_t: [f64; 3],
+) -> PyResult<Py<PyDict>> {
+    let mut working = atoms.to_core_cloned()?;
+    let n = working.size();
+    let bond_list: Vec<fastatoms_core::md::spin::SpinLatticeBond> = bonds
+        .into_iter()
+        .map(|(i, j, j0_ev, alpha_inv_a, r0_a)| fastatoms_core::md::spin::SpinLatticeBond {
+            i,
+            j,
+            j0_ev,
+            alpha_inv_a,
+            r0_a,
+        })
+        .collect();
+    let cfg = fastatoms_core::md::spin::SldConfig {
+        timestep_fs,
+        steps,
+        gilbert_damping,
+        spin_substeps,
+        external_field_t: fastatoms_core::core::vec3::Vec3::new(
+            external_field_t[0],
+            external_field_t[1],
+            external_field_t[2],
+        ),
+        ..Default::default()
+    };
+    let res = py.detach(|| {
+        fastatoms_core::md::spin::run_coupled_spin_lattice_dynamics(&mut working, &bond_list, &cfg)
+    });
+    if let Some(err) = take_stashed_py_err() {
+        return Err(err);
+    }
+    let out = res.map_err(to_py_err)?;
+    atoms.write_back(working)?;
+    let mut spins_flat = Vec::with_capacity(3 * n);
+    for s in out.final_spins {
+        spins_flat.extend_from_slice(&[s.x, s.y, s.z]);
+    }
+    let dict = PyDict::new(py);
+    dict.set_item("steps", out.steps)?;
+    dict.set_item("times_fs", vec_to_array1(py, out.times_fs))?;
+    dict.set_item("lattice_potential_ev", vec_to_array1(py, out.lattice_potential_ev))?;
+    dict.set_item("lattice_kinetic_ev", vec_to_array1(py, out.lattice_kinetic_ev))?;
+    dict.set_item("spin_energy_ev", vec_to_array1(py, out.spin_energy_ev))?;
+    dict.set_item("total_energy_ev", vec_to_array1(py, out.total_energy_ev))?;
+    dict.set_item("final_spins", crate::helpers::vec_to_array2(py, spins_flat, n, 3)?)?;
+    Ok(dict.unbind())
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDynamicsStopReason>()?;
     m.add_class::<PyDynamicsStep>()?;
@@ -1392,6 +1683,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_class::<PyThermostat>()?;
     m.add_class::<PyBerendsenThermostat>()?;
+    m.add_class::<PyCSVR>()?;
     m.add_class::<PyLangevin>()?;
     m.add_class::<PyNose>()?;
     m.add_class::<PyNoseHoover>()?;
@@ -1400,6 +1692,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_class::<PyBarostat>()?;
     m.add_class::<PyBerendsenBarostat>()?;
+    m.add_class::<PyCRescale>()?;
     m.add_class::<PyParrinelloRahman>()?;
     m.add_function(wrap_pyfunction!(make_barostat, m)?)?;
     m.add_function(wrap_pyfunction!(barostat_names, m)?)?;
@@ -1422,5 +1715,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(instantaneous_pressure, m)?)?;
 
     m.add_class::<PyTrajectoryWriter>()?;
+    m.add_class::<PySpinHamiltonian>()?;
+    m.add_function(wrap_pyfunction!(run_coupled_spin_lattice_dynamics, m)?)?;
     Ok(())
 }

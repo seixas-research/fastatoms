@@ -1,3 +1,6 @@
+pub mod random_crystal;
+pub use random_crystal::*;
+
 pub mod bulk {
     use std::f64::consts::PI;
 
@@ -2131,9 +2134,30 @@ pub mod cluster {
             normal: Vec3,
             distance: f64,
         }
+        let cell = bulk(&[symbol], lattice, a, 0.0, true)?;
+        let cell_mat = *cell.cell().matrix();
+        let recip_rows = cell.cell().inverse_matrix().transposed();
+        let pg_ops = crate::symmetry::lattice_point_group(cell.cell(), 1e-4)?;
+
         let mut planes = Vec::new();
         for facet in energies {
-            for direction in equivalent_directions(facet.h, facet.k, facet.l)? {
+            if facet.h == 0 && facet.k == 0 && facet.l == 0 {
+                return Err(FastAtomsError::build(
+                    "surface normal (0, 0, 0) is not a valid Miller index",
+                ));
+            }
+            // Miller normal in Cartesian coordinates: n = h b1 + k b2 + l b3
+            let n0 = (Vec3::new(facet.h as f64, facet.k as f64, facet.l as f64) * recip_rows)
+                .normalized();
+            let mut family: Vec<Vec3> = Vec::new();
+            for op in &pg_ops {
+                let r_cart = *cell.cell().inverse_matrix() * (*op) * cell_mat;
+                let dir = (n0 * r_cart).normalized();
+                if !family.iter().any(|u: &Vec3| (*u - dir).norm() < 1e-6) {
+                    family.push(dir);
+                }
+            }
+            for direction in family {
                 planes.push(Plane {
                     normal: direction,
                     distance: facet.energy / smallest,
@@ -2141,20 +2165,28 @@ pub mod cluster {
             }
         }
 
-        let cell = bulk(&[symbol], lattice, a, 0.0, true)?;
+        let max_dist = planes
+            .iter()
+            .map(|p| p.distance)
+            .fold(1.0_f64, f64::max);
+        let heights = cell.cell().heights();
         let grow = |scale: f64| -> Vec<Vec3> {
             let mut points = PointSet::new(a * 1e-4);
-            let reach = (scale.ceil() as i32) + 2;
-            for i in -reach..=reach {
-                for j in -reach..=reach {
-                    for k in -reach..=reach {
+            let max_r = max_dist * scale * a;
+            let reach = [
+                (max_r / heights[0].max(1e-6)).ceil() as i32 + 2,
+                (max_r / heights[1].max(1e-6)).ceil() as i32 + 2,
+                (max_r / heights[2].max(1e-6)).ceil() as i32 + 2,
+            ];
+            let a0 = cell_mat.row(0);
+            let a1 = cell_mat.row(1);
+            let a2 = cell_mat.row(2);
+            for i in -reach[0]..=reach[0] {
+                for j in -reach[1]..=reach[1] {
+                    for k in -reach[2]..=reach[2] {
+                        let shift = a0 * (i as f64) + a1 * (j as f64) + a2 * (k as f64);
                         for s in 0..cell.size() {
-                            let site = cell.position(s);
-                            let p = Vec3::new(
-                                site.x + (i as f64) * a,
-                                site.y + (j as f64) * a,
-                                site.z + (k as f64) * a,
-                            );
+                            let p = cell.position(s) + shift;
                             let inside = planes.iter().all(|plane| {
                                 let along = p.x * plane.normal.x
                                     + p.y * plane.normal.y
@@ -2211,3 +2243,29 @@ pub use cluster::*;
 pub use nanotube::*;
 pub use surface::*;
 pub use twod::*;
+
+#[cfg(test)]
+mod phase2_wulff_tests {
+    use super::*;
+
+    #[test]
+    fn hcp_wulff_uses_hexagonal_point_group_and_lattice_vectors() {
+        let energies = [
+            SurfaceEnergy { h: 0, k: 0, l: 1, energy: 1.0 },
+            SurfaceEnergy { h: 1, k: 0, l: 0, energy: 1.1 },
+        ];
+        let np = wulff("Mg", Lattice::HCP, 3.21, &energies, 55, 8.0).unwrap();
+        assert!(np.size() >= 25 && np.size() <= 90, "unexpected Mg Wulff size {}", np.size());
+        // Check nearest-neighbor distance equals HCP a = 3.21 A (within 1e-3 A)
+        let mut min_d = f64::INFINITY;
+        for i in 0..np.size() {
+            for j in (i + 1)..np.size() {
+                let d = (np.position(j) - np.position(i)).norm();
+                if d < min_d {
+                    min_d = d;
+                }
+            }
+        }
+        assert!((min_d - 3.21).abs() < 1e-2, "expected HCP NN ~3.21 A, got {}", min_d);
+    }
+}

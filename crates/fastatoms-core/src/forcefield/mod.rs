@@ -1307,6 +1307,44 @@ pub mod ewald {
                 }
             }
 
+            // Yeh–Berkowitz (1999) EW3DC 2D slab dipole correction when exactly
+            // two axes are periodic and one axis is non-periodic (e.g. [true, true, false]):
+            // E_slab = (2π k_e / V) M_n²,  F_i = -(4π k_e / V) q_i M_n n̂.
+            let pbc = atoms.cell().pbc();
+            let n_periodic = pbc.iter().filter(|&&b| b).count();
+            if n_periodic == 2 {
+                let non_p_axis = pbc.iter().position(|&b| !b).unwrap();
+                let a1 = cell.row((non_p_axis + 1) % 3);
+                let a2 = cell.row((non_p_axis + 2) % 3);
+                let n_hat = a1.cross(a2).normalized();
+                let mut m_n = 0.0;
+                for i in 0..n {
+                    let r = Vec3::load(&positions[3 * i..3 * i + 3]);
+                    m_n += charges[i] * dot(r, n_hat);
+                }
+                let e_slab = TWO_PI * units::coulomb * m_n * m_n / volume;
+                result.energy.reciprocal += e_slab;
+                if need_forces {
+                    let pref = -2.0 * TWO_PI * units::coulomb * m_n / volume;
+                    for i in 0..n {
+                        let f_i = n_hat * (pref * charges[i]);
+                        result.forces[3 * i] += f_i.x;
+                        result.forces[3 * i + 1] += f_i.y;
+                        result.forces[3 * i + 2] += f_i.z;
+                    }
+                }
+                if need_stress {
+                    // ∂E_slab / ∂ε_ab = -E_slab δ_ab + 2 E_slab n_a n_b
+                    let nv = [n_hat.x, n_hat.y, n_hat.z];
+                    for a in 0..3 {
+                        for b in 0..3 {
+                            let delta = if a == b { 1.0 } else { 0.0 };
+                            virial[3 * a + b] += e_slab * (2.0 * nv[a] * nv[b] - delta);
+                        }
+                    }
+                }
+            }
+
             if need_stress {
                 let inv_vol = 1.0 / volume;
                 result.stress = [
@@ -1907,9 +1945,11 @@ pub mod forcefield {
 }
 
 pub mod carbon;
+pub mod spme;
 
 pub use carbon::*;
 pub use ewald::*;
 pub use forcefield::*;
+pub use spme::*;
 pub use topology::*;
 pub use water::*;

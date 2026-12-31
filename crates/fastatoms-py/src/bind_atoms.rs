@@ -812,6 +812,85 @@ impl PyAtoms {
         self.set_masses(Some(value))
     }
 
+    #[getter]
+    fn has_magmoms(&self) -> PyResult<bool> {
+        self.with_atoms(|a| a.has_magmoms())
+    }
+
+    fn get_magmoms<'py>(&self, py: Python<'py>) -> PyResult<Py<PyAny>> {
+        let mm = self.with_atoms(|a| a.magmoms().clone())?;
+        match mm {
+            fastatoms_core::core::atoms::MagneticMoments::None => Ok(py.None()),
+            fastatoms_core::core::atoms::MagneticMoments::Collinear(v) => {
+                Ok(vec_to_array1(py, v).into_any().unbind())
+            }
+            fastatoms_core::core::atoms::MagneticMoments::NonCollinear(vecs) => {
+                let n = vecs.len();
+                let mut flat = Vec::with_capacity(3 * n);
+                for v in vecs {
+                    flat.push(v.x);
+                    flat.push(v.y);
+                    flat.push(v.z);
+                }
+                Ok(vec_to_array2(py, flat, n, 3)?.into_any().unbind())
+            }
+        }
+    }
+
+    fn get_initial_magnetic_moments<'py>(&self, py: Python<'py>) -> PyResult<Py<PyAny>> {
+        let (mm, n) = self.with_atoms(|a| (a.magmoms().clone(), a.size()))?;
+        match mm {
+            fastatoms_core::core::atoms::MagneticMoments::None => {
+                Ok(vec_to_array1(py, vec![0.0; n]).into_any().unbind())
+            }
+            fastatoms_core::core::atoms::MagneticMoments::Collinear(v) => {
+                Ok(vec_to_array1(py, v).into_any().unbind())
+            }
+            fastatoms_core::core::atoms::MagneticMoments::NonCollinear(vecs) => {
+                let mut flat = Vec::with_capacity(3 * n);
+                for v in vecs {
+                    flat.push(v.x);
+                    flat.push(v.y);
+                    flat.push(v.z);
+                }
+                Ok(vec_to_array2(py, flat, n, 3)?.into_any().unbind())
+            }
+        }
+    }
+
+    #[pyo3(signature = (magmoms=None))]
+    fn set_magmoms(&self, magmoms: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+        let Some(obj) = magmoms.filter(|o| !o.is_none()) else {
+            return self.with_atoms_mut(|a| a.clear_magmoms());
+        };
+        let n = self.with_atoms(|a| a.size())?;
+        // Detect 2D (N, 3) non-collinear vs 1D (N,) collinear
+        if let Ok(flat3) = as_flat_doubles(obj, n, 3, "magmoms") {
+            let mut vecs = Vec::with_capacity(n);
+            for c in flat3.chunks_exact(3) {
+                vecs.push(fastatoms_core::core::vec3::Vec3::new(c[0], c[1], c[2]));
+            }
+            return self.with_atoms_mut(|a| a.set_noncollinear_magmoms(vecs).map_err(to_py_err))?;
+        }
+        let flat1 = as_flat_doubles(obj, n, 1, "magmoms")?;
+        self.with_atoms_mut(|a| a.set_collinear_magmoms(flat1).map_err(to_py_err))?
+    }
+
+    #[pyo3(signature = (magmoms=None))]
+    fn set_initial_magnetic_moments(&self, magmoms: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+        self.set_magmoms(magmoms)
+    }
+
+    #[getter(magmoms)]
+    fn get_magmoms_prop<'py>(&self, py: Python<'py>) -> PyResult<Py<PyAny>> {
+        self.get_magmoms(py)
+    }
+
+    #[setter(magmoms)]
+    fn set_magmoms_prop(&self, value: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+        self.set_magmoms(value)
+    }
+
     fn get_momenta<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
         let (vals, n) = self.with_atoms(|a| (a.momenta(), a.size()))?;
         vec_to_array2(py, vals, n, 3)

@@ -409,6 +409,7 @@ enum Destination {
     Mass,
     Charge,
     Tag,
+    Magmom,
     Custom,
 }
 
@@ -422,6 +423,7 @@ fn destination_of(column: &PropertyColumn) -> Destination {
         "masses" | "mass" => Destination::Mass,
         "charges" | "charge" | "initial_charges" => Destination::Charge,
         "tags" | "tag" => Destination::Tag,
+        "magmom" | "magmoms" | "initial_magmoms" | "magnetic_moments" => Destination::Magmom,
         _ if column.kind == 'S' => Destination::Skip,
         _ => Destination::Custom,
     }
@@ -745,6 +747,19 @@ impl ExtxyzReader {
                     let tags: Vec<i32> = buf_col.values.into_iter().map(|v| v as i32).collect();
                     atoms.set_tags(&tags)?;
                 }
+                Destination::Magmom => {
+                    if buf_col.count == 1 {
+                        atoms.set_collinear_magmoms(buf_col.values)?;
+                    } else if buf_col.count == 3 {
+                        let mut vecs = Vec::with_capacity(atoms.size());
+                        for chunk in buf_col.values.chunks_exact(3) {
+                            vecs.push(crate::core::vec3::Vec3::new(chunk[0], chunk[1], chunk[2]));
+                        }
+                        atoms.set_noncollinear_magmoms(vecs)?;
+                    } else {
+                        atoms.set_array(&buf_col.name, buf_col.values, buf_col.count)?;
+                    }
+                }
                 Destination::Custom => {
                     atoms.set_array(&buf_col.name, buf_col.values, buf_col.count)?;
                 }
@@ -1007,6 +1022,29 @@ pub fn append_extxyz_frame(out: &mut String, atoms: &Atoms, options: &ExtxyzOpti
             spec: PropertyColumn::new("charges", 'R', 1),
             data: ColumnData::Owned(atoms.charges()),
         });
+    }
+    if atoms.has_magmoms() && (wanted("magmom") || wanted("magmoms")) {
+        match atoms.magmoms() {
+            crate::core::atoms::MagneticMoments::Collinear(m) => {
+                columns.push(OutputColumn {
+                    spec: PropertyColumn::new("magmom", 'R', 1),
+                    data: ColumnData::Borrowed(m),
+                });
+            }
+            crate::core::atoms::MagneticMoments::NonCollinear(vecs) => {
+                let mut flat = Vec::with_capacity(3 * vecs.len());
+                for v in vecs {
+                    flat.push(v.x);
+                    flat.push(v.y);
+                    flat.push(v.z);
+                }
+                columns.push(OutputColumn {
+                    spec: PropertyColumn::new("magmoms", 'R', 3),
+                    data: ColumnData::Owned(flat),
+                });
+            }
+            crate::core::atoms::MagneticMoments::None => {}
+        }
     }
     for name in &options.arrays {
         if matches!(name.as_str(), "forces" | "velo" | "masses" | "charges") {
