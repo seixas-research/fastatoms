@@ -1,18 +1,19 @@
 # FastAtoms
 
-[![Build](https://github.com/seixas-research/fastatoms/actions/workflows/ci.yml/badge.svg)](https://github.com/seixas-research/fastatoms/actions/workflows/ci.yml)
-[![Conda](https://img.shields.io/conda/vn/conda-forge/fastatoms.svg)](https://anaconda.org/conda-forge/fastatoms)
-[![PyPI](https://img.shields.io/pypi/v/fastatoms.svg)](https://pypi.org/project/fastatoms/)
-[![Python](https://img.shields.io/pypi/pyversions/fastatoms.svg)](https://pypi.org/project/fastatoms/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green?style=for-the-badge&logo=opensourceinitiative&logoColor=white)](LICENSE)
+[![Rust 1.85+](https://img.shields.io/badge/Rust-1.85+-b7410e.svg?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Python 3.14+](https://img.shields.io/badge/Python-3.14+-fcbc2c.svg?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
+[![PyPI version](https://img.shields.io/pypi/v/mandacaru.svg?style=for-the-badge&logo=pypi&logoColor=white)](https://pypi.org/project/fastatoms/)
+[![GitHub](https://img.shields.io/badge/GitHub-mandacaru-181717?style=for-the-badge&logo=github)](https://github.com/seixas-research/fastatoms)
 
-> **A high-performance pure-Rust engine for atomistic, magnetic, and phonon simulations — driven from Python, Jupyter, and CLI.**
+
+> **A high-performance pure-Rust engine for atomistic simulations**
 
 ---
 
 ## Overview
 
-FastAtoms (`v0.3.2`) combines a self-contained **Rust** numerical engine (`fastatoms-core`), zero-copy **PyO3 / NumPy** Python bindings (`fastatoms-py`), a unified **CLI** (`fastatoms-cli`), and a zero-dependency interactive scientific visualization suite (`fastatoms.viz`).
+FastAtoms combines a self-contained **Rust** numerical engine (`fastatoms-core`), zero-copy **PyO3 / NumPy** Python bindings (`fastatoms-py`), a unified **CLI** (`fastatoms-cli`), and a zero-dependency interactive scientific visualization suite (`fastatoms.viz`).
 
 - **Pure-Rust, self-contained physics:** Linked-cell $O(N)$ neighbor lists with Verlet/skin caching (`NeighborListCache`) and `PositionSoA` kernels, native complex Householder Hermitian eigensolvers, $O(N\log N)$ Smooth Particle Mesh Ewald (SPME), 230 space groups + 80 layer groups + 75 rod groups + molecular point groups + 1,651 relativistic magnetic space groups + Spin Space Groups, harmonic/anharmonic phonons (RTA, BiCGSTAB exact LBTE, D-type Wigner), MD/enhanced sampling/PIMD/coupled Spin-Lattice Dynamics, and NEB/AutoNEB/SS-NEB/Dimer — with **zero C++, spglib, Phonopy, or GUI dependencies in `fastatoms-core`**.
 - **Safe zero-copy Python ergonomics:** `atoms.positions` and `atoms.numbers` return pin-guarded zero-copy NumPy views (`BufferPinGuard`) backed directly by Rust memory, releasing the GIL (`py.detach`) during heavy compute and interoperating seamlessly with ASE (`to_ase` / `from_ase`).

@@ -5,12 +5,12 @@ build-backend = "maturin"
 
 [project]
 name = "fastatoms"
-version = "26.12.1"
-description = "High-performance Rust core for atomistic simulations, driven from Python"
+version = "26.12.2"
+description = "A high-performance pure-Rust engine for atomistic simulations"
 readme = "README.md"
 license = { file = "LICENSE" }
-requires-python = ">=3.9"
-dependencies = ["numpy>=1.20"]
+requires-python = ">=3.14"
+dependencies = ["numpy>=2.60"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",
