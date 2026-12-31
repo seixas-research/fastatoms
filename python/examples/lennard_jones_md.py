@@ -8,7 +8,7 @@ model and the integrator are a few lines of numpy on top. This is the pattern
 FastAtoms is built for: keep the inner loops in C++, keep the science in
 Python.
 
-    python python/examples/lennard_jones_md.py examples/argon.yaml
+    python python/examples/lennard_jones_md.py examples/01_structures_and_io/argon.yaml
 """
 
 from __future__ import annotations
@@ -101,7 +101,7 @@ def velocity_verlet(atoms: fa.Atoms, calculator, timestep: float, steps: int,
 
 
 def main(argv: list[str]) -> int:
-    path = argv[1] if len(argv) > 1 else "examples/argon.yaml"
+    path = argv[1] if len(argv) > 1 else "examples/01_structures_and_io/argon.yaml"
     deck = fa.read_input(path)
 
     # Sections FastAtoms does not interpret are still available verbatim.

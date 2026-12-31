@@ -495,5 +495,43 @@ def write_bxsf(
     grid: Sequence[int],
     spin: int = ...,
 ) -> None: ...
+def spme_evaluate(
+    atoms: Atoms,
+    charges: Sequence[float],
+    cutoff: float = ...,
+    alpha: float | None = ...,
+    grid: Sequence[int] | None = ...,
+    spline_order: int = ...,
+) -> dict[str, Any]: ...
+def run_dimer(
+    atoms: Atoms,
+    initial_mode: ArrayLike | None = ...,
+    fmax: float = ...,
+    max_steps: int = ...,
+    dimer_separation: float = ...,
+    max_step: float = ...,
+    seed: int = ...,
+) -> dict[str, Any]: ...
+def run_ssneb(
+    initial: Atoms,
+    final_atoms: Atoms,
+    images: int = ...,
+    spring_constant: float = ...,
+    pressure_ev_a3: float = ...,
+    climbing: bool = ...,
+    fmax: float = ...,
+    max_steps: int = ...,
+) -> dict[str, Any]: ...
+def run_coupled_spin_lattice_dynamics(
+    atoms: Atoms,
+    bonds: Sequence[tuple[int, int, float, float, float]],
+    timestep_fs: float = ...,
+    steps: int = ...,
+    gilbert_damping: float = ...,
+    spin_substeps: int = ...,
+    external_field_t: Sequence[float] = ...,
+) -> dict[str, Any]: ...
+
+from . import viz as viz
 
 def __getattr__(name: str) -> Any: ...

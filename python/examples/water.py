@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Rigid water: SPC and SPC/E, Ewald electrostatics, SHAKE and RATTLE.
 
-    python python/examples/water.py examples/water_spce.yaml
+    python python/examples/water.py examples/02_calculators_and_dft/water_spce.yaml
 
 Everything here runs on parameters compiled into FastAtoms, so no model file
 and no external program is needed.
@@ -216,7 +216,7 @@ def drive_from_the_input_file(path: str) -> None:
 
 
 def main(argv: list[str]) -> int:
-    path = argv[1] if len(argv) > 1 else "examples/water_spce.yaml"
+    path = argv[1] if len(argv) > 1 else "examples/02_calculators_and_dft/water_spce.yaml"
     print(f"FastAtoms {fa.__version__}\n")
     the_models()
     atoms = what_a_box_looks_like()

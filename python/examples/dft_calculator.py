@@ -8,7 +8,7 @@ Shows the two halves of the calculator interface:
      staging jobs you will submit to a queue yourself.
   2. The evaluation loop, which is identical whichever engine is attached.
 
-    python python/examples/dft_calculator.py examples/dft_silicon.yaml
+    python python/examples/dft_calculator.py examples/02_calculators_and_dft/dft_silicon.yaml
 """
 
 from __future__ import annotations
@@ -90,7 +90,7 @@ def equation_of_state(atoms: fa.Atoms, calculator) -> None:
 
 
 def main(argv: list[str]) -> int:
-    path = argv[1] if len(argv) > 1 else "examples/dft_silicon.yaml"
+    path = argv[1] if len(argv) > 1 else "examples/02_calculators_and_dft/dft_silicon.yaml"
     deck = fa.read_input(path)
     atoms = deck.atoms
 

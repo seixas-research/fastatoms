@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Machine-learning potentials: the two backends, and what each one is for.
 
-    python python/examples/mlip.py examples/mlip_water.yaml
+    python python/examples/mlip.py examples/02_calculators_and_dft/mlip_water.yaml
 
 Unlike the other examples, this one needs a trained model. Export a MACE
 checkpoint once to get the in-process path::
@@ -205,7 +205,7 @@ def drive_from_the_input_file(path: str) -> None:
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("input", nargs="?", default="examples/mlip_water.yaml")
+    parser.add_argument("input", nargs="?", default="examples/02_calculators_and_dft/mlip_water.yaml")
     parser.add_argument("--model", default=os.environ.get("FASTATOMS_TEST_MLIP_MODEL", ""),
                         help="a .pt archive (in process) or a checkpoint (worker)")
     parser.add_argument("--family", default="mace")

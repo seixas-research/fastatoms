@@ -358,7 +358,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "fastatoms-cli"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "clap",
  "fastatoms-core",
@@ -367,7 +367,7 @@ dependencies = [
 
 [[package]]
 name = "fastatoms-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "approx",
  "bytemuck",
@@ -395,7 +395,7 @@ dependencies = [
 
 [[package]]
 name = "fastatoms-py"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "fastatoms-core",
  "nalgebra",

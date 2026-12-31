@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Harmonic phonons by finite displacements.
 
-    python python/examples/phonons.py examples/phonons_argon.yaml
+    python python/examples/phonons.py examples/05_phonons_and_transport/phonons_argon.yaml
 
 Everything here runs on the built-in Lennard-Jones calculator, so no DFT
 installation is needed. Swapping in ``fa.VASP(...)`` changes nothing else: the
@@ -185,7 +185,7 @@ def drive_from_the_input_file(path: str) -> None:
 
 
 def main(argv: list[str]) -> int:
-    path = argv[1] if len(argv) > 1 else "examples/phonons_argon.yaml"
+    path = argv[1] if len(argv) > 1 else "examples/05_phonons_and_transport/phonons_argon.yaml"
     print(f"FastAtoms {fa.__version__}\n")
     what_symmetry_saves()
     frequencies_along_a_path()

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Molecular dynamics: integrators, thermostats and barostats.
 
-    python python/examples/molecular_dynamics.py examples/md_argon.yaml
+    python python/examples/molecular_dynamics.py examples/04_molecular_dynamics/md_argon.yaml
 
 Everything runs on the built-in Lennard-Jones calculator, so no DFT
 installation is needed. Swapping in ``fa.VASP(...)`` changes nothing else.
@@ -174,7 +174,7 @@ def drive_from_the_input_file(path: str) -> None:
 
 
 def main(argv: list[str]) -> int:
-    path = argv[1] if len(argv) > 1 else "examples/md_argon.yaml"
+    path = argv[1] if len(argv) > 1 else "examples/04_molecular_dynamics/md_argon.yaml"
     print(f"FastAtoms {fa.__version__}\n")
     compare_integrators()
     compare_thermostats()

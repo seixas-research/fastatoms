@@ -977,17 +977,19 @@ structure:
 fn all_eleven_example_yaml_decks_parse() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let expected = [
-        "argon.yaml",
-        "dft_silicon.yaml",
-        "md_argon.yaml",
-        "mlip_water.yaml",
-        "neb_argon.yaml",
-        "phonons_argon.yaml",
-        "relax_argon.yaml",
-        "silicon.yaml",
-        "slab.yaml",
-        "water_spce.yaml",
-        "water.yaml",
+        "01_structures_and_io/argon.yaml",
+        "01_structures_and_io/silicon.yaml",
+        "01_structures_and_io/slab.yaml",
+        "01_structures_and_io/water.yaml",
+        "02_calculators_and_dft/dft_silicon.yaml",
+        "02_calculators_and_dft/mlip_water.yaml",
+        "02_calculators_and_dft/water_spce.yaml",
+        "03_optimization_and_neb/neb_argon.yaml",
+        "03_optimization_and_neb/relax_argon.yaml",
+        "03_optimization_and_neb/pipeline_relax_to_md.yaml",
+        "04_molecular_dynamics/md_argon.yaml",
+        "05_phonons_and_transport/phonons_argon.yaml",
+        "06_symmetry_and_magnetism/fe_bcc_magnetic.yaml",
     ];
     for name in expected {
         let p = root.join(name);

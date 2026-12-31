@@ -4,7 +4,7 @@
 
 The Python mirror of ``examples/run_input.cpp``.
 
-    python python/examples/read_input.py examples/silicon.yaml 3.0
+    python python/examples/read_input.py examples/01_structures_and_io/silicon.yaml 3.0
 """
 
 from __future__ import annotations

@@ -1,0 +1,37 @@
+# Multi-stage declarative YAML workflow: relax an Ar dimer, then run NVE MD.
+# Validate: fastatoms validate examples/03_optimization_and_neb/pipeline_relax_to_md.yaml
+# Execute : fastatoms run examples/03_optimization_and_neb/pipeline_relax_to_md.yaml
+
+structure:
+  symbols: [Ar, Ar]
+  positions:
+    - [0.0, 0.0, 0.0]
+    - [4.4, 0.0, 0.0]
+  cell: 12.0
+  pbc: [true, true, true]
+
+simulation:
+  task: single_point
+  calculator:
+    name: lennard_jones
+    parameters:
+      epsilon: 0.0103
+      sigma: 3.40
+      cutoff: 6.0
+
+stages:
+  - id: relax
+    task: optimize
+    optimizer:
+      algorithm: lbfgs
+      fmax: 1.0e-4
+      max_steps: 50
+  - id: equilibrate
+    task: md
+    input_from: relax
+    md:
+      ensemble: nve
+      timestep_fs: 2.0
+      steps: 20
+      temperature_k: 40.0
+      seed: 1

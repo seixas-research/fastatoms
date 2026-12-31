@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Geometry optimization: the four algorithms, and cell relaxation.
 
-    python python/examples/relaxation.py examples/relax_argon.yaml
+    python python/examples/relaxation.py examples/03_optimization_and_neb/relax_argon.yaml
 
 Everything here runs on the built-in Lennard-Jones calculator, so no DFT
 installation is needed. Swapping in ``fa.VASP(...)`` changes nothing else.
@@ -115,7 +115,7 @@ def drive_from_the_input_file(path: str) -> None:
 
 
 def main(argv: list[str]) -> int:
-    path = argv[1] if len(argv) > 1 else "examples/relax_argon.yaml"
+    path = argv[1] if len(argv) > 1 else "examples/03_optimization_and_neb/relax_argon.yaml"
     print(f"FastAtoms {fa.__version__}\n")
     compare_algorithms()
     watch_a_relaxation()
